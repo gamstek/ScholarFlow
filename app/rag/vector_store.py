@@ -21,6 +21,9 @@ FAISS 向量库模块。
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,9 @@ from typing import Any
 import numpy as np
 
 from app.storage.database import INDEX_DIR, ensure_data_dirs
+
+
+_DISK_LOCK = threading.RLock()
 
 
 @dataclass
@@ -96,6 +102,7 @@ class FaissVectorStore:
 
         self.index = None
         self.metadata: list[dict[str, Any]] = []
+        self._disk_signature = None
 
     def create_empty_index(self) -> None:
         """
@@ -118,10 +125,25 @@ class FaissVectorStore:
         如果本地已有索引，则加载；
         否则创建空索引。
         """
-        if self.index_path.exists() and self.metadata_path.exists():
-            self.load()
-        else:
-            self.create_empty_index()
+        with _DISK_LOCK:
+            signature = self._file_signature()
+            if signature is None:
+                self.create_empty_index()
+            else:
+                self.load()
+            self._disk_signature = signature
+
+    def _file_signature(self) -> tuple[tuple[int, int], ...] | None:
+        try:
+            files = [path.stat() for path in (self.index_path, self.metadata_path)]
+        except FileNotFoundError:
+            return None
+        return tuple((file.st_mtime_ns, file.st_size) for file in files)
+
+    def refresh_if_changed(self) -> None:
+        with _DISK_LOCK:
+            if self._file_signature() != self._disk_signature:
+                self.load_or_create()
 
     def load(self) -> None:
         """
@@ -174,15 +196,34 @@ class FaissVectorStore:
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
         self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
 
-        faiss.write_index(self.index, str(self.index_path))
-
-        with self.metadata_path.open("w", encoding="utf-8") as file:
-            json.dump(
-                self.metadata,
-                file,
-                ensure_ascii=False,
-                indent=2,
-            )
+        with _DISK_LOCK:
+            staged_index = self.index_path.with_suffix(".index.tmp")
+            staged_metadata = self.metadata_path.with_suffix(".json.tmp")
+            prior_index = self.index_path.with_suffix(".index.prev.tmp")
+            try:
+                faiss.write_index(self.index, str(staged_index))
+                with staged_metadata.open("w", encoding="utf-8") as file:
+                    json.dump(self.metadata, file, ensure_ascii=False, indent=2)
+                prior_index.unlink(missing_ok=True)
+                if self.index_path.is_file():
+                    try:
+                        os.link(self.index_path, prior_index)
+                    except OSError:
+                        shutil.copyfile(self.index_path, prior_index)
+                staged_index.replace(self.index_path)
+                try:
+                    staged_metadata.replace(self.metadata_path)
+                except OSError:
+                    if prior_index.is_file():
+                        prior_index.replace(self.index_path)
+                    else:
+                        self.index_path.unlink(missing_ok=True)
+                    raise
+                self._disk_signature = self._file_signature()
+            finally:
+                staged_index.unlink(missing_ok=True)
+                staged_metadata.unlink(missing_ok=True)
+                prior_index.unlink(missing_ok=True)
 
     def add_embeddings(
         self,
@@ -317,11 +358,10 @@ class FaissVectorStore:
         """
         self.create_empty_index()
 
-        if self.index_path.exists():
-            self.index_path.unlink()
-
-        if self.metadata_path.exists():
-            self.metadata_path.unlink()
+        with _DISK_LOCK:
+            self.index_path.unlink(missing_ok=True)
+            self.metadata_path.unlink(missing_ok=True)
+            self._disk_signature = None
 
     @property
     def ntotal(self) -> int:

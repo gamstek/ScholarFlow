@@ -25,6 +25,8 @@ export interface Paper {
   is_open_access?: number;
   local_pdf_path?: string | null;
   local_text_path?: string | null;
+  has_pdf: boolean;
+  is_processing: boolean;
   pipeline_step?: string | null;
   pipeline_error?: string | null;
   created_at?: string | null;
@@ -33,7 +35,9 @@ export interface Paper {
 
 export interface PaperResponse {
   papers: Paper[];
-  total?: number;
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface Stat {
@@ -43,6 +47,7 @@ export interface Stat {
 
 export interface StatsResponse {
   papers_total: number;
+  processing_count: number;
   chunks_total: number;
   paper_status: Stat[];
 }
@@ -157,19 +162,7 @@ export interface AgentSessionDetail {
   }>;
 }
 
-export interface PaperDetail {
-  id: number;
-  title: string;
-  abstract: string | null;
-  doi: string | null;
-  year: number | null;
-  journal: string | null;
-  status: string;
-  domain_score: number;
-  local_pdf_path: string | null;
-  local_text_path: string | null;
-  authors_json: string | null;
-}
+export type PaperDetail = Paper;
 
 export interface PaperText {
   paper_id: number;
@@ -212,7 +205,7 @@ async function del<T>(url: string): Promise<T> {
 export const api = {
   health: () => get<HealthInfo>('/health'),
   stats: () => get<StatsResponse>('/stats'),
-  papers: (limit = 50) => get<PaperResponse>(`/papers?limit=${limit}`),
+  papers: (limit = 50, offset = 0) => get<PaperResponse>(`/papers?limit=${limit}&offset=${offset}`),
 
   // 新版检索：支持 natural_query
   search: (params: {
@@ -309,7 +302,7 @@ export const api = {
   processPaper: (paperId: number) =>
     post<ProcessResult>(`/papers/${paperId}/process`, {}),
 
-  // 批量入库（metadata）
+  // 批量入库并自动处理全文
   importPapersBatch: (papers: Array<{
     title: string;
     abstract?: string | null;
@@ -330,7 +323,7 @@ export const api = {
     total: number;
     success_count: number;
     failed_count: number;
-    results: Array<{ success: boolean; paper_id?: number; title?: string; error?: string }>;
+    results: Array<{ success: boolean; paper_id?: number; title?: string; status?: string; error?: string }>;
   }>('/papers/import-batch', { papers }),
 
   // 批量处理
@@ -383,7 +376,7 @@ export const api = {
       method: 'POST',
       body: formData,
     });
-    if (!res.ok) throw new Error(`上传失败 (${res.status})`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `上传失败 (${res.status})`);
     return (await res.json()) as { paper_id: number; message: string };
   },
 
@@ -395,7 +388,7 @@ export const api = {
       method: 'POST',
       body: formData,
     });
-    if (!res.ok) throw new Error(`上传失败 (${res.status})`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `上传失败 (${res.status})`);
     return (await res.json()) as { paper_id: number; title: string; message: string };
   },
 };

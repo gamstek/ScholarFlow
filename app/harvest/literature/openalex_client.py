@@ -19,6 +19,7 @@ API 端点：https://api.openalex.org/works
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -167,7 +168,7 @@ class OpenAlexClient:
         # 期刊/来源
         primary_location = item.get("primary_location", {}) or {}
         source_info = primary_location.get("source", {}) or {}
-        journal = source_info.get("display_name") or item.get("host_venue", {}).get("display_name")
+        journal = source_info.get("display_name") or (item.get("host_venue") or {}).get("display_name")
 
         # DOI
         doi = item.get("doi", "")
@@ -176,7 +177,7 @@ class OpenAlexClient:
 
         # PMID/PMCID
         ids = item.get("ids", {}) or {}
-        pmid = str(ids.get("pmid", "")) or None
+        pmid = ids.get("pmid") or None
         pmcid = ids.get("pmcid") or None
 
         # 引用计数
@@ -185,7 +186,8 @@ class OpenAlexClient:
         # 开放获取
         oa = item.get("open_access", {}) or {}
         is_oa = 1 if oa.get("is_oa") else 0
-        pdf_url = oa.get("oa_url") or None
+        pdf_urls = openalex_pdf_urls(item)
+        pdf_url = pdf_urls[0] if pdf_urls else None
 
         # 摘要（OpenAlex 可能通过 inverted abstract 索引提供）
         abstract = None
@@ -249,3 +251,29 @@ class OpenAlexClient:
         raise RuntimeError(
             f"OpenAlex 请求失败，已重试 {self.max_retries} 次。最后错误：{last_error}"
         )
+
+
+def openalex_pdf_urls(item: dict[str, Any]) -> list[str]:
+    """优先使用明确的开放获取 PDF 直链，最后才尝试 OA 地址。"""
+    oa = item.get("open_access") or {}
+    best = item.get("best_oa_location") or {}
+    locations = [best, item.get("primary_location") or {}, *(item.get("locations") or [])]
+    urls = [location.get("pdf_url") for location in locations if location.get("is_oa")]
+    if best.get("pdf_url"):
+        urls.insert(0, best["pdf_url"])
+    if oa.get("is_oa"):
+        urls.append(oa.get("oa_url"))
+    return list(dict.fromkeys(url for url in urls if url))
+
+
+def is_openalex_content_pdf(url: str) -> bool:
+    return re.fullmatch(r"https://content\.openalex\.org/works/W[1-9][0-9]*\.pdf", url) is not None
+
+
+def openalex_cached_pdf_url(item: dict[str, Any]) -> str | None:
+    """Accept only the content endpoint advertised for this exact OpenAlex work."""
+    work = re.fullmatch(r"https://openalex\.org/(W[1-9][0-9]*)", str(item.get("id") or ""))
+    if not work:
+        return None
+    expected = f"https://content.openalex.org/works/{work[1]}.pdf"
+    return expected if (item.get("content_urls") or {}).get("pdf") == expected else None

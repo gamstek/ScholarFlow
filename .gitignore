@@ -9,6 +9,9 @@ __pycache__/
 venv/
 env/
 .env
+/.env.local
+/.env.local.*
+/compose.override.yaml
 
 # IDE
 .vscode/
@@ -42,6 +45,7 @@ data/index/
 data/db/
 data/spectra/
 data/compounds/
+/data/sessions.json
 *.pdf
 *.index
 *.faiss

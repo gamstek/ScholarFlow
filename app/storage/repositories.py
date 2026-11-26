@@ -12,10 +12,12 @@ repositories.py
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 
 from app.storage.database import async_session_factory
 from app.storage.models import (
@@ -35,13 +37,44 @@ def normalize_doi(doi: Optional[str]) -> Optional[str]:
     """标准化 DOI。"""
     if not doi:
         return None
-    value = doi.strip()
-    value = value.replace("https://doi.org/", "")
-    value = value.replace("http://doi.org/", "")
-    value = value.replace("doi:", "")
-    value = value.replace("DOI:", "")
+    value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", doi.strip(), flags=re.IGNORECASE)
     value = value.strip().lower()
     return value or None
+
+
+def paper_identifiers(doi=None, pmid=None, pmcid=None) -> dict[str, str]:
+    """统一数据库、搜索源与工具使用的文献标识。"""
+    keys = {}
+    value = normalize_doi(doi)
+    if value and re.fullmatch(r"10\.\d{4,9}/\S+", value):
+        keys["doi"] = value
+    for field, raw in (("pmid", pmid), ("pmcid", pmcid)):
+        tail = str(raw or "").strip().rstrip("/").rsplit("/", 1)[-1]
+        if field == "pmcid":
+            tail = re.sub(r"^PMC", "", tail, flags=re.IGNORECASE)
+        if re.fullmatch(r"[0-9]+", tail):
+            keys[field] = tail
+    return keys
+
+
+def matching_paper_identifiers(left: dict[str, str], right: dict[str, str]) -> bool:
+    shared = left.keys() & right.keys()
+    return bool(shared) and all(left[field] == right[field] for field in shared)
+
+
+def paper_identifier_filters(values: dict[str, set[str]]) -> list:
+    """查找规范值以及旧记录里的 PubMed/PMC URL 形式。"""
+    filters = []
+    for field, keys in values.items():
+        if not keys:
+            continue
+        column = getattr(Paper, field)
+        if field != "doi":
+            column = func.regexp_replace(func.rtrim(column, "/"), "^.*/", "")
+            if field == "pmcid":
+                column = func.regexp_replace(func.upper(column), "^PMC", "")
+        filters.append(column.in_(keys))
+    return filters
 
 
 def to_json(value: Any) -> Optional[str]:
@@ -148,13 +181,15 @@ class PaperRepository:
         """
         插入或更新文献（原子 upsert）。
 
-        去重逻辑：DOI > PMID > PMCID > title + year。
-        使用 PostgreSQL ON CONFLICT 实现原子操作。
+        仅合并可靠标识一致的文献。同名或出版年份相同不是版本标识。
 
         authors_json 存储采用 [{"name": "..."}] 格式，
         若提供 author_affiliations 则直接使用，否则从 authors (list[str]) 转换。
         """
-        normalized_doi = normalize_doi(doi)
+        identifiers = paper_identifiers(doi, pmid, pmcid)
+        normalized_doi = identifiers.get("doi")
+        pmid = identifiers.get("pmid")
+        pmcid = f"PMC{identifiers['pmcid']}" if "pmcid" in identifiers else None
 
         # 构建 authors_json（list[dict] with name）
         if author_affiliations:
@@ -168,9 +203,7 @@ class PaperRepository:
             authors_json_value = None
 
         async with async_session_factory() as session:
-            existing = await self._find_existing_paper(
-                session, title, year, normalized_doi, pmid, pmcid
-            )
+            existing = await self._find_existing_paper(session, identifiers)
 
             if existing is not None:
                 # 更新已有记录
@@ -180,8 +213,8 @@ class PaperRepository:
                     "year": year or existing.year,
                     "journal": journal or existing.journal,
                     "doi": normalized_doi or existing.doi,
-                    "pmid": pmid or existing.pmid,
-                    "pmcid": pmcid or existing.pmcid,
+                    "pmid": existing.pmid or pmid,
+                    "pmcid": existing.pmcid or pmcid,
                     "crossref_id": crossref_id or existing.crossref_id,
                     "source": source or existing.source,
                     "url": url or existing.url,
@@ -231,47 +264,18 @@ class PaperRepository:
                 await session.commit()
                 return paper.id
 
-    async def _find_existing_paper(
-        self, session, title, year, doi, pmid, pmcid
-    ) -> Optional[Paper]:
-        """查找已有文献（DOI > PMID > PMCID > title+year）。"""
-        if doi:
-            result = await session.execute(
-                select(Paper).where(Paper.doi == doi)
-            )
-            row = result.scalar_one_or_none()
-            if row:
-                return row
-
-        if pmid:
-            result = await session.execute(
-                select(Paper).where(Paper.pmid == pmid)
-            )
-            row = result.scalar_one_or_none()
-            if row:
-                return row
-
-        if pmcid:
-            result = await session.execute(
-                select(Paper).where(Paper.pmcid == pmcid)
-            )
-            row = result.scalar_one_or_none()
-            if row:
-                return row
-
-        if title and year:
-            from sqlalchemy import func as sqla_func
-            result = await session.execute(
-                select(Paper).where(
-                    sqla_func.lower(Paper.title) == title.strip().lower(),
-                    Paper.year == year,
-                )
-            )
-            row = result.scalar_one_or_none()
-            if row:
-                return row
-
-        return None
+    async def _find_existing_paper(self, session, identifiers: dict[str, str]) -> Optional[Paper]:
+        if not identifiers:
+            return None
+        filters = paper_identifier_filters({field: {key} for field, key in identifiers.items()})
+        matches = (await session.scalars(select(Paper).where(or_(*filters)))).all()
+        if not matches:
+            return None
+        if len(matches) != 1 or not matching_paper_identifiers(
+            identifiers, paper_identifiers(matches[0].doi, matches[0].pmid, matches[0].pmcid),
+        ):
+            raise ValueError("文献标识与现有记录冲突，无法安全合并。")
+        return matches[0]
 
     async def get_paper(self, paper_id: int) -> Optional[dict[str, Any]]:
         async with async_session_factory() as session:
@@ -313,14 +317,37 @@ class PaperRepository:
         status: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         async with async_session_factory() as session:
-            stmt = select(Paper)
-            if min_domain_score is not None:
-                stmt = stmt.where(Paper.domain_score >= min_domain_score)
-            if status is not None:
-                stmt = stmt.where(Paper.status == status)
+            stmt = select(Paper).where(*self._list_filters(status, min_domain_score))
             stmt = stmt.order_by(Paper.year.desc(), Paper.id.desc()).limit(limit).offset(offset)
             result = await session.execute(stmt)
             return [_row_to_dict(row) for row in result.scalars().all()]
+
+    @staticmethod
+    def _list_filters(status: str | None, min_domain_score: float | None) -> list:
+        conditions = []
+        if status is not None:
+            conditions.append(Paper.status == status)
+        if min_domain_score is not None:
+            conditions.append(Paper.domain_score >= min_domain_score)
+        return conditions
+
+    async def count_papers(self, status: str | None = None, min_domain_score: float | None = None) -> int:
+        async with async_session_factory() as session:
+            count = await session.scalar(select(func.count(Paper.id)).where(*self._list_filters(status, min_domain_score)))
+            return int(count or 0)
+
+    async def get_embedding_chunk_ids(self, paper_id: int) -> list[int]:
+        async with async_session_factory() as session:
+            result = await session.scalars(select(Chunk.id).where(Chunk.paper_id == paper_id))
+            return list(result)
+
+    async def attach_pdf(self, paper_id: int, relative_path: str) -> None:
+        """替换 PDF 后从解析阶段重新开始。"""
+        async with async_session_factory() as session:
+            await session.execute(update(Paper).where(Paper.id == paper_id).values(
+                local_pdf_path=relative_path, local_text_path=None, status="pdf_downloaded",
+            ))
+            await session.commit()
 
     async def update_file_paths(
         self,
@@ -341,6 +368,28 @@ class PaperRepository:
                 stmt = update(Paper).where(Paper.id == paper_id).values(**values)
                 await session.execute(stmt)
                 await session.commit()
+
+    async def fill_missing_pmcid(self, paper_id: int, pmcid: str) -> bool:
+        """Remember a verified cross-reference without overwriting another accession."""
+        accession = paper_identifiers(pmcid=pmcid).get("pmcid")
+        if not accession:
+            return False
+        async with async_session_factory() as session:
+            paper = await session.get(Paper, paper_id, with_for_update=True)
+            if paper is None:
+                return False
+            if paper.pmcid:
+                return paper_identifiers(pmcid=paper.pmcid) == paper_identifiers(pmcid=pmcid)
+            filters = paper_identifier_filters({"pmcid": {accession}})
+            if await session.scalar(select(Paper.id).where(Paper.id != paper_id, *filters).limit(1)):
+                return False
+            paper.pmcid = f"PMC{accession}"
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                return False
+            return True
 
     async def update_title(self, paper_id: int, title: str) -> None:
         """更新文献标题（从 PDF metadata 同步）。"""

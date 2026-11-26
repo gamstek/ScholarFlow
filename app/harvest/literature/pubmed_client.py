@@ -26,6 +26,7 @@ import urllib.request
 from typing import Any, Optional
 
 from app.harvest.literature._http_utils import decode_response_body
+from app.harvest.literature._pmc_archive import normalize_pmcid
 from app.harvest.literature.europe_pmc_client import PaperMetadata
 
 
@@ -174,13 +175,11 @@ class PubmedClient:
                 if m:
                     year = int(m.group(1))
 
-            # 解析 DOI
+            # ESummary 可以同时提供 DOI 和 PMC 全文档案号。
             article_ids = item.get("articleids", [])
-            doi = None
-            for aid in article_ids:
-                if aid.get("idtype") == "doi":
-                    doi = aid.get("value")
-                    break
+            doi = next((aid.get("value") for aid in article_ids if aid.get("idtype") == "doi"), None)
+            pmcid = next((accession for aid in article_ids if aid.get("idtype") in {"pmc", "pmcid"}
+                          and (accession := normalize_pmcid(aid.get("value")))), None)
 
             # 期刊名
             journal = item.get("source", "") or item.get("fulljournalname", "")
@@ -200,7 +199,7 @@ class PubmedClient:
                 journal=journal or None,
                 doi=doi,
                 pmid=pmid,
-                pmcid=None,
+                pmcid=pmcid,
                 source="pubmed",
                 url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else None,
                 pdf_url=None,

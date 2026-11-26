@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Bot, User, Send, Loader2, AlertCircle, Wrench, Plus, MessageSquare, Trash2, ChevronLeft } from 'lucide-react';
 import { api, type AgentChatResult, type AgentSession } from '../lib/api';
+import { useRefreshLibrary } from '../hooks/usePapers';
 
 interface Message {
   role: 'user' | 'assistant';
@@ -15,6 +16,7 @@ const SUGGESTIONS = [
 ];
 
 export function AgentChatPage() {
+  const refreshLibrary = useRefreshLibrary();
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -123,6 +125,7 @@ export function AgentChatPage() {
 
     try {
       const result = await api.agentChat(message, currentSessionId || undefined);
+      if (result.tool_calls.some((call) => call.tool === 'import_paper')) void refreshLibrary();
 
       // 如果是新会话，更新 currentSessionId
       if (!currentSessionId) {

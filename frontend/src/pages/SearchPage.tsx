@@ -1,10 +1,13 @@
-import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { useState, useMemo, useEffect, useId } from 'react';
 import {
   Search, Loader2, AlertCircle, Layers,
-  BookOpen, Plus, ExternalLink, Sparkles, Tag, X, User, CheckSquare, Square, Download,
+  BookOpen, Plus, Sparkles, Tag, X, User, Check, CheckSquare, Square, Download,
 } from 'lucide-react';
 import { api, type SearchResult, type SearchHit } from '../lib/api';
 import { PageHeader } from '../components/PageHeader';
+import { DoiLink, normalizeDoi } from '../components/DoiLink';
+import { PaperPreviewDialog } from '../components/PaperPreviewDialog';
+import { useRefreshLibrary } from '../hooks/usePapers';
 
 // 数据源配置（聚合数据库 + 细分期刊源）
 const SOURCES = [
@@ -52,12 +55,31 @@ const OPENALEX_PREPRINT_SOURCES = [
 ];
 
 type SearchMode = 'keyword' | 'natural';
+const PREVIEW_HISTORY_KEY = 'scholarflow_previewed_papers_v1';
+
+function getPreviewKey(hit: SearchHit): string {
+  const doi = normalizeDoi(hit.doi).toLowerCase();
+  if (doi) return `doi:${doi}`;
+  if (hit.pmid) return `pmid:${hit.pmid.replace(/\/$/, '').split('/').pop()}`;
+  if (hit.pmcid) return `pmcid:${hit.pmcid.replace(/\/$/, '').split('/').pop()?.toUpperCase()}`;
+  return getHitKey(hit);
+}
+
+function getHitKey(hit: SearchHit): string {
+  const doi = normalizeDoi(hit.doi).toLowerCase();
+  const pmid = hit.pmid?.replace(/\/$/, '').split('/').pop();
+  const pmcid = hit.pmcid?.replace(/\/$/, '').split('/').pop()?.toUpperCase();
+  return doi || pmid || pmcid
+    ? JSON.stringify(['ids', doi, pmid, pmcid])
+    : JSON.stringify(['citation', hit.source, hit.url, hit.title, hit.year, hit.journal, hit.authors, hit.pdf_url]);
+}
 
 interface SearchPageProps {
   onSelectPaper?: (paperId: number) => void;
 }
 
 export function SearchPage({ onSelectPaper }: SearchPageProps) {
+  const refreshLibrary = useRefreshLibrary();
   const [mode, setMode] = useState<SearchMode>('natural');
   const [query, setQuery] = useState('');
   const [naturalQuery, setNaturalQuery] = useState('');
@@ -83,10 +105,12 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
     sources: Record<string, { done: boolean; count: number; error?: string }>;
   } | null>(null);
   const [detailHit, setDetailHit] = useState<SearchHit | null>(null);
-  const [translating, setTranslating] = useState(false);
-  const [translatedAbstract, setTranslatedAbstract] = useState<string | null>(null);
-  const [translationError, setTranslationError] = useState(false);
-  const translateRequestIdRef = useRef(0);
+  const [previewedKeys, setPreviewedKeys] = useState<Set<string>>(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(PREVIEW_HISTORY_KEY) || '[]');
+      return new Set(Array.isArray(saved) ? saved.filter((key) => typeof key === 'string') : []);
+    } catch { return new Set(); }
+  });
 
   // ---- localStorage 持久化：关闭网页后重新打开恢复检索结果 ----
   const STORAGE_KEY = 'scholarflow_search_state';
@@ -140,43 +164,16 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
     }
   }, [result, mode, query, naturalQuery, sources, maxResults, countMode, maxTotal, sortBy, sortOrder, author, journal, language]);
 
-  // 点击卡片 → 显示元数据模态框
-  const handleCardClick = useCallback((hit: SearchHit) => {
+  useEffect(() => {
+    try { localStorage.setItem(PREVIEW_HISTORY_KEY, JSON.stringify([...previewedKeys].slice(-2000))); }
+    catch { /* 本次打开期间仍保留预览状态 */ }
+  }, [previewedKeys]);
+
+  const handleCardClick = (hit: SearchHit) => {
+    const key = getPreviewKey(hit);
     setDetailHit(hit);
-    setTranslatedAbstract(null);
-    setTranslationError(false);
-
-    // 检测是否英文摘要，是则自动翻译
-    if (hit.abstract) {
-      const hasCjk = /[\u4e00-\u9fff]/.test(hit.abstract);
-      if (!hasCjk) {
-        setTranslating(true);
-
-        // 递增请求 ID，用于消除快速切换卡片时的竞态条件
-        translateRequestIdRef.current += 1;
-        const requestId = translateRequestIdRef.current;
-
-        api.translate(hit.abstract)
-          .then((res) => {
-            if (requestId === translateRequestIdRef.current) {
-              setTranslatedAbstract(res.translated);
-              setTranslationError(false);
-            }
-          })
-          .catch(() => {
-            if (requestId === translateRequestIdRef.current) {
-              setTranslatedAbstract(null);
-              setTranslationError(true);
-            }
-          })
-          .finally(() => {
-            if (requestId === translateRequestIdRef.current) {
-              setTranslating(false);
-            }
-          });
-      }
-    }
-  }, []);
+    setPreviewedKeys((prev) => prev.has(key) ? prev : new Set([...prev, key]));
+  };
 
   const toggleSource = (value: string) => {
     setSources((prev) => {
@@ -242,8 +239,7 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
   };
 
   const handleImport = async (hit: SearchHit) => {
-    // 用 DOI 或标题作为唯一 key
-    const key = hit.doi || hit.title;
+    const key = getHitKey(hit);
     if (importingIds.has(key)) return;
 
     setImportingIds((prev) => new Set(prev).add(key));
@@ -269,23 +265,13 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
 
       // 入库成功后立即更新 UI 状态（不等流水线）
       setImportedIds((prev) => new Set(prev).add(key));
-      if (result) {
-        setResult({
-          ...result,
-          results: result.results.map((r) =>
-            r.title === hit.title
-              ? { ...r, in_library: true, paper_id: importResult.paper_id, library_status: 'metadata_only' }
-              : r
-          ),
-        });
-      }
-
-      // 触发后台流水线（失败时仅警告，不改变入库状态）
-      try {
-        await api.processPaper(importResult.paper_id);
-      } catch {
-        setError('论文已入库，但流水线触发失败。请在文献库中手动点击「处理」。');
-      }
+      setResult((current) => current && ({
+        ...current,
+        results: current.results.map((r) => getHitKey(r) === key
+          ? { ...r, in_library: true, paper_id: importResult.paper_id, library_status: importResult.status }
+          : r),
+      }));
+      void refreshLibrary();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -298,8 +284,6 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
   };
 
   // ---- 多选功能 ----
-  const getHitKey = (hit: SearchHit) => hit.doi || hit.title;
-
   const toggleSelectHit = (hit: SearchHit) => {
     const key = getHitKey(hit);
     setSelectedHitKeys((prev) => {
@@ -358,40 +342,24 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
       );
 
       // 更新 UI 状态
-      const newImportedKeys = new Set(importedIds);
-      const updatedResults = [...result.results];
-      for (const r of batchResult.results) {
-        if (r.success && r.title) {
-          const hit = sortedResults.find((h) => h.title === r.title);
-          if (hit) {
-            newImportedKeys.add(getHitKey(hit));
-            const idx = updatedResults.findIndex((u) => u.title === r.title);
-            if (idx >= 0) {
-              updatedResults[idx] = {
-                ...updatedResults[idx],
-                in_library: true,
-                paper_id: r.paper_id ?? null,
-                library_status: 'metadata_only',
-              };
-            }
-          }
+      const importedByKey = new Map<string, (typeof batchResult.results)[number]>();
+      batchResult.results.forEach((item, index) => {
+        if (item.success && item.paper_id != null && toImport[index]) {
+          importedByKey.set(getHitKey(toImport[index]), item);
         }
-      }
-      setImportedIds(newImportedKeys);
+      });
+      setImportedIds((prev) => new Set([...prev, ...importedByKey.keys()]));
       setSelectedHitKeys(new Set());
-      setResult({ ...result, results: updatedResults });
+      setResult((current) => current && ({
+        ...current,
+        results: current.results.map((hit) => {
+          const item = importedByKey.get(getHitKey(hit));
+          return item ? { ...hit, in_library: true, paper_id: item.paper_id ?? null,
+                          library_status: item.status || 'metadata_only' } : hit;
+        }),
+      }));
 
-      // 触发批量流水线
-      const successIds = batchResult.results
-        .filter((r) => r.success && r.paper_id != null)
-        .map((r) => r.paper_id!);
-      if (successIds.length > 0) {
-        try {
-          await api.processPapersBatch(successIds);
-        } catch {
-          setError(`${successIds.length} 篇论文已入库，但部分流水线触发失败。请在文献库中手动处理。`);
-        }
-      }
+      if (batchResult.success_count > 0) void refreshLibrary();
 
       if (batchResult.failed_count > 0) {
         setError(`${batchResult.success_count} 篇入库成功，${batchResult.failed_count} 篇失败`);
@@ -842,11 +810,12 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
             <div className="space-y-3">
               {sortedResults.map((hit, i) => (
                 <PaperCard
-                  key={i}
+                  key={getHitKey(hit)}
                   hit={hit}
                   rank={i + 1}
-                  importing={importingIds.has(hit.doi || hit.title)}
-                  imported={importedIds.has(hit.doi || hit.title) || hit.in_library}
+                  importing={importingIds.has(getHitKey(hit))}
+                  imported={importedIds.has(getHitKey(hit)) || hit.in_library}
+                  previewed={previewedKeys.has(getPreviewKey(hit))}
                   selected={selectedHitKeys.has(getHitKey(hit))}
                   onToggleSelect={() => toggleSelectHit(hit)}
                   onImport={() => handleImport(hit)}
@@ -865,50 +834,7 @@ export function SearchPage({ onSelectPaper }: SearchPageProps) {
         </div>
       )}
 
-      {/* 元数据模态框 */}
-      {detailHit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 animate-fade-in"
-          onClick={() => { setDetailHit(null); setTranslatedAbstract(null); setTranslationError(false); setTranslating(false); }}>
-          <div className="bg-white rounded-2xl shadow-xl max-w-2xl w-full mx-4 max-h-[85vh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}>
-            <div className="sticky top-0 bg-white border-b border-gray-100 px-6 py-4 flex items-center justify-between rounded-t-2xl">
-              <h3 className="text-sm font-semibold text-gray-900 pr-4">文献详情</h3>
-              <button onClick={() => { setDetailHit(null); setTranslatedAbstract(null); setTranslationError(false); setTranslating(false); }}
-                className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="px-6 py-4 space-y-4">
-              <h4 className="text-base font-semibold text-gray-900 leading-snug">{detailHit.title}</h4>
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                {detailHit.authors && detailHit.authors.length > 0 && (
-                  <div className="col-span-2"><span className="text-gray-400">作者：</span><span className="text-gray-700">{detailHit.authors.join(', ')}</span></div>
-                )}
-                {detailHit.year && <div><span className="text-gray-400">年份：</span><span className="text-gray-700">{detailHit.year}</span></div>}
-                {detailHit.journal && <div><span className="text-gray-400">期刊：</span><span className="text-gray-700 italic">{detailHit.journal}</span></div>}
-                {detailHit.doi && <div><span className="text-gray-400">DOI：</span><a href={`https://doi.org/${detailHit.doi}`} target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:text-blue-700 font-mono">{detailHit.doi}</a></div>}
-                <div><span className="text-gray-400">来源：</span><span className="text-gray-700">{detailHit.source}</span></div>
-                {detailHit.is_open_access === 1 && <div><span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-50 text-emerald-600 border border-emerald-100">开放获取</span></div>}
-              </div>
-              {detailHit.abstract && (
-                <div>
-                  <h5 className="text-xs font-medium text-gray-500 mb-2 uppercase tracking-wide">摘要（原文）</h5>
-                  <p className="text-sm text-gray-700 leading-relaxed">{detailHit.abstract}</p>
-                </div>
-              )}
-              {detailHit.abstract && (
-                <div>
-                  <h5 className="text-xs font-medium text-gray-500 mb-2 uppercase tracking-wide">中文翻译{translating && <Loader2 className="w-3 h-3 animate-spin inline ml-2" />}</h5>
-                  {translating ? <p className="text-sm text-gray-400 italic">翻译中...</p>
-                  : translationError ? <p className="text-sm text-red-500 italic">翻译失败，请稍后重试</p>
-                  : translatedAbstract ? <p className="text-sm text-gray-700 leading-relaxed">{translatedAbstract}</p>
-                  : <p className="text-sm text-gray-400 italic">已为中文，无需翻译</p>}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {detailHit && <PaperPreviewDialog hit={detailHit} onClose={() => setDetailHit(null)} />}
     </div>
   );
 }
@@ -922,6 +848,7 @@ function PaperCard({
   rank,
   importing,
   imported,
+  previewed,
   selected,
   onToggleSelect,
   onImport,
@@ -932,15 +859,21 @@ function PaperCard({
   rank: number;
   importing: boolean;
   imported: boolean;
+  previewed: boolean;
   selected: boolean;
   onToggleSelect: () => void;
   onImport: () => void;
   onView: () => void;
   onClick: () => void;
 }) {
+  const previewStatusId = useId();
   return (
     <div
-      onClick={onClick}
+      onClick={(event) => {
+        if (event.target instanceof Element && event.target.closest('a, button')) return;
+        event.currentTarget.querySelector<HTMLButtonElement>('h3 button')?.focus();
+        onClick();
+      }}
       className="rounded-xl border border-gray-200 bg-white p-4 hover:shadow-sm hover:border-indigo-200 transition-all cursor-pointer">
       <div className="flex items-start gap-3">
         {/* 多选框 */}
@@ -966,9 +899,19 @@ function PaperCard({
         <div className="flex-1 min-w-0">
           {/* 标题 */}
           <div className="flex items-start gap-2 mb-1">
-            <h3 className="text-sm font-medium text-gray-900 leading-snug flex-1">
-              {hit.title}
+            <h3 className="min-w-0 flex-1 text-sm leading-snug">
+              <button type="button" aria-haspopup="dialog" onClick={onClick}
+                aria-describedby={previewed ? previewStatusId : undefined}
+                className={`cursor-pointer text-left hover:underline ${previewed ? 'font-normal text-gray-500' : 'font-semibold text-gray-900'}`}>
+                {hit.title}
+              </button>
             </h3>
+            {previewed && (
+              <span id={previewStatusId} className="inline-flex min-h-6 shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-slate-100 px-2 text-xs font-semibold text-slate-700">
+                <Check aria-hidden="true" className="h-3.5 w-3.5" />
+                已预览
+              </span>
+            )}
             {hit.is_open_access === 1 && (
               <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] bg-emerald-50 text-emerald-600 border border-emerald-100">
                 OA
@@ -979,7 +922,7 @@ function PaperCard({
           {/* 元信息 */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500 mb-2">
             {hit.year && <span>{hit.year}</span>}
-            {hit.journal && <span className="truncate max-w-[200px]">{hit.journal}</span>}
+            <span className="break-words text-gray-700">期刊：{hit.journal?.trim() || '未提供'}</span>
             {hit.source && <span className="text-gray-400">{hit.source}</span>}
             {hit.tags && hit.tags.length > 0 && hit.tags.map((tag) => (
               <span key={tag} className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
@@ -1017,18 +960,7 @@ function PaperCard({
             </span>
 
             {/* DOI 链接 */}
-            {hit.doi && (
-              <a
-                href={`https://doi.org/${hit.doi}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => e.stopPropagation()}
-                className="flex items-center gap-1 text-[11px] text-blue-500 hover:text-blue-700"
-              >
-                <ExternalLink className="w-3 h-3" />
-                {hit.doi}
-              </a>
-            )}
+            {hit.doi && <span className="min-w-0 text-[11px]"><DoiLink doi={hit.doi} /></span>}
 
             <div className="flex-1" />
 

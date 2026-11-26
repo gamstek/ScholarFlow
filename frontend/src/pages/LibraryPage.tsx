@@ -1,20 +1,22 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
-import { usePapers } from '../hooks/usePapers';
+import { Fragment, useState, useRef, useEffect } from 'react';
+import { LIBRARY_PAGE_SIZE, usePapers } from '../hooks/usePapers';
 import { api } from '../lib/api';
 import { Database, FileText, CheckCircle2, Clock, RefreshCw, BookOpen, FolderOpen, Play, Loader2, AlertCircle, XCircle, Upload, Eye, Trash2, CheckSquare, Square } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { EmptyState } from '../components/EmptyState';
+import { DoiLink } from '../components/DoiLink';
 import type { Paper } from '../lib/api';
 
 const STATUS_CONFIG: Record<string, { label: string; cls: string }> = {
   indexed:        { label: '已索引',   cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   chunked:        { label: '已切块',   cls: 'bg-blue-50 text-blue-700 border-blue-200' },
   parsed:         { label: '已解析',   cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  pdf_downloaded: { label: '已下载',   cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  pdf_downloaded: { label: 'PDF 已保存', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   metadata_only:  { label: '仅元数据', cls: 'bg-gray-50 text-gray-600 border-gray-200' },
 };
 
 const STEP_LABELS: Record<string, string> = {
+  queued:           '等待处理',
   downloading_pdf:  '下载 PDF',
   parsing_pdf:      '解析 PDF',
   building_chunks:  '切块',
@@ -23,88 +25,52 @@ const STEP_LABELS: Record<string, string> = {
   failed:           '失败',
 };
 
-const POLL_INTERVAL = 2000;       // 轮询间隔 2s
-const MAX_POLL_ROUNDS = 60;       // 最大轮询次数（2 分钟）
-
 interface LibraryPageProps {
   onSelectPaper: (paperId: number) => void;
+  page: number;
+  onPageChange: (page: number) => void;
 }
 
-export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
-  const { papers, stats, deletePaper } = usePapers();
-  const [processingIds, setProcessingIds] = useState<Set<number>>(new Set());
+export function LibraryPage({ onSelectPaper, page, onPageChange }: LibraryPageProps) {
+  const { papers, stats, deletePaper, refresh } = usePapers(page);
+  const [startingIds, setStartingIds] = useState<Set<number>>(new Set());
   const [expandedErrors, setExpandedErrors] = useState<Set<number>>(new Set());
   const [expandedSource, setExpandedSource] = useState<Set<number>>(new Set());
   const [uploadingId, setUploadingId] = useState<number | null>(null);
   const [standaloneUploading, setStandaloneUploading] = useState(false);
   const [selectedPaperIds, setSelectedPaperIds] = useState<Set<number>>(new Set());
   const [batchProcessing, setBatchProcessing] = useState(false);
+  const [actionError, setActionError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const standaloneFileInputRef = useRef<HTMLInputElement>(null);
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const pollCountRef = useRef<number>(0);
-  const papersRef = useRef(papers);
-  papersRef.current = papers;  // 始终保持最新引用
-
-  const paperList = papers.data?.papers || [];
+  const paperList = papers.isPlaceholderData ? [] : papers.data?.papers || [];
   const statData = stats.data;
   const isFetching = papers.isFetching || stats.isFetching;
 
   const indexedCount = statData?.paper_status?.find((s) => s.status === 'indexed')?.count || 0;
-  const pendingCount = statData?.paper_status?.find((s) => s.status === 'metadata_only')?.count || 0;
+  const pendingCount = Math.max(0, (statData?.papers_total ?? 0) - indexedCount);
+  const total = papers.data?.total ?? statData?.papers_total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / LIBRARY_PAGE_SIZE));
+  const offset = (page - 1) * LIBRARY_PAGE_SIZE;
+  const processablePapers = paperList.filter((p) => p.status !== 'indexed' && !p.is_processing && !startingIds.has(p.id));
+  const allSelected = processablePapers.length > 0 && processablePapers.every((p) => selectedPaperIds.has(p.id));
 
-  // 全局单一轮询：检查 processingIds 中所有论文的状态
-  const startPolling = useCallback(() => {
-    if (pollTimerRef.current) return; // 已在轮询
-
-    pollCountRef.current = 0;
-    pollTimerRef.current = setInterval(async () => {
-      pollCountRef.current += 1;
-      await papersRef.current.refetch();
-
-      // 检查是否所有 processingIds 的论文都已完成或失败
-      const currentPapers = papersRef.current.data?.papers || [];
-      setProcessingIds((prev) => {
-        if (prev.size === 0) return prev;
-
-        const stillProcessing = new Set<number>();
-        for (const id of prev) {
-          const p = currentPapers.find((pp) => pp.id === id);
-          if (p && p.pipeline_step && p.pipeline_step !== 'done' && p.pipeline_step !== 'failed') {
-            stillProcessing.add(id);
-          }
-        }
-
-        // 全部完成或超时则停止轮询
-        if (stillProcessing.size === 0 || pollCountRef.current >= MAX_POLL_ROUNDS) {
-          if (pollTimerRef.current) {
-            clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-          }
-          return new Set<number>(); // 清空
-        }
-        return stillProcessing;
-      });
-    }, POLL_INTERVAL);
-  }, []);  // 不再依赖 papers，通过 papersRef 读取最新值
-
-  // 组件卸载时清理轮询
   useEffect(() => {
-    return () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-    };
-  }, []);
+    if (papers.data && !papers.isPlaceholderData && page > pageCount) onPageChange(pageCount);
+  }, [papers.data, papers.isPlaceholderData, page, pageCount, onPageChange]);
+
+  useEffect(() => setSelectedPaperIds(new Set()), [page]);
 
   const handleProcess = async (paperId: number) => {
-    setProcessingIds((prev) => new Set(prev).add(paperId));
+    setActionError('');
+    setStartingIds((prev) => new Set(prev).add(paperId));
     try {
       await api.processPaper(paperId);
-      startPolling();
-    } catch {
-      setProcessingIds((prev) => {
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingIds((prev) => {
         const next = new Set(prev);
         next.delete(paperId);
         return next;
@@ -142,8 +108,8 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
     }
     try {
       await deletePaper.mutateAsync(paper.id);
-    } catch {
-      // 错误由 react-query 处理
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -156,12 +122,12 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
     const file = e.target.files?.[0];
     if (!file || !uploadingId) return;
 
+    setActionError('');
     try {
       await api.uploadPdf(uploadingId, file);
-      setProcessingIds((prev) => new Set(prev).add(uploadingId));
-      startPolling();
-    } catch {
-      // 错误由 refetch 后的状态显示
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploadingId(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -173,12 +139,13 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
     if (!file) return;
 
     setStandaloneUploading(true);
+    setActionError('');
     try {
-      const result = await api.uploadStandalonePdf(file);
-      setProcessingIds((prev) => new Set(prev).add(result.paper_id));
-      startPolling();
-    } catch {
-      // 错误由 refetch 后的状态显示
+      await api.uploadStandalonePdf(file);
+      onPageChange(1);
+      await refresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setStandaloneUploading(false);
       if (standaloneFileInputRef.current) standaloneFileInputRef.current.value = '';
@@ -195,12 +162,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
   };
 
   const toggleSelectAllPapers = () => {
-    const processablePapers = paperList.filter(
-      (p) => p.status !== 'indexed' && !processingIds.has(p.id)
-    );
     if (processablePapers.length === 0) return;
-
-    const allSelected = processablePapers.every((p) => selectedPaperIds.has(p.id));
     if (allSelected) {
       setSelectedPaperIds(new Set());
     } else {
@@ -211,13 +173,10 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
   const handleBatchProcess = async () => {
     if (selectedPaperIds.size === 0) return;
     setBatchProcessing(true);
+    setActionError('');
 
     try {
-      // 过滤掉已索引或正在处理的
-      const idsToProcess = [...selectedPaperIds].filter((id) => {
-        const p = paperList.find((pp) => pp.id === id);
-        return p && p.status !== 'indexed' && !processingIds.has(id);
-      });
+      const idsToProcess = processablePapers.filter((p) => selectedPaperIds.has(p.id)).map((p) => p.id);
 
       if (idsToProcess.length === 0) {
         setSelectedPaperIds(new Set());
@@ -226,26 +185,14 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
 
       const batchResult = await api.processPapersBatch(idsToProcess);
 
-      // 将触发成功的加入 processingIds 并启动轮询
-      const triggeredIds = batchResult.results
-        .filter((r) => r.success)
-        .map((r) => r.paper_id);
-      if (triggeredIds.length > 0) {
-        setProcessingIds((prev) => {
-          const next = new Set(prev);
-          triggeredIds.forEach((id) => next.add(id));
-          return next;
-        });
-        startPolling();
-      }
-
       setSelectedPaperIds(new Set());
+      await refresh();
 
       if (batchResult.not_found > 0 || batchResult.triggered < batchResult.total) {
-        // 部分失败，静默处理；状态会在 refetch 后通过 UI 体现
+        setActionError(`已提交 ${batchResult.triggered} 篇，${batchResult.total - batchResult.triggered} 篇未能提交。`);
       }
-    } catch {
-      // 错误由 refetch 后的状态显示
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBatchProcessing(false);
     }
@@ -281,7 +228,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
               上传 PDF
             </button>
             <button
-              onClick={() => papers.refetch()}
+              onClick={() => void refresh()}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs text-gray-600 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
@@ -297,12 +244,18 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
           <StatCard icon={Database} label="文献总数" value={statData.papers_total} color="indigo" />
           <StatCard icon={FileText} label="文本块" value={statData.chunks_total} color="blue" />
           <StatCard icon={CheckCircle2} label="已索引" value={indexedCount} color="emerald" />
-          <StatCard icon={Clock} label="待处理" value={pendingCount} color="amber" />
+          <StatCard icon={Clock} label="未索引" value={pendingCount} color="amber" />
         </div>
       )}
 
+      {actionError && <p role="status" className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">{actionError}</p>}
+
       {/* 文献表格 */}
-      {paperList.length === 0 ? (
+      {papers.isPending || papers.isPlaceholderData ? (
+        <p className="py-12 text-center text-sm text-gray-500">正在加载文献…</p>
+      ) : papers.isError && !papers.data ? (
+        <p role="status" className="py-12 text-center text-sm text-red-700">无法加载文献库，请刷新重试。</p>
+      ) : paperList.length === 0 ? (
         <EmptyState
           icon={BookOpen}
           title="文献库为空"
@@ -311,43 +264,46 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
       ) : (
         <div className="rounded-xl border border-gray-200 bg-white overflow-hidden">
           <table className="w-full text-sm table-fixed">
+            <caption className="sr-only">已入库文献及处理状态</caption>
             <thead>
               <tr className="bg-gray-50 border-b border-gray-200">
-                <th className="text-center px-3 py-2.5 font-medium text-gray-500 text-xs w-10">
+                <th scope="col" className="text-center px-3 py-2.5 font-medium text-gray-500 text-xs w-10">
                   <button
                     onClick={toggleSelectAllPapers}
                     className="text-gray-400 hover:text-indigo-500 transition-colors"
-                    title="全选可处理文献"
+                    title="全选本页可处理文献"
+                    aria-label="全选本页可处理文献"
                   >
-                    {paperList.filter((p) => p.status !== 'indexed' && !processingIds.has(p.id)).length > 0 &&
-                      paperList.filter((p) => p.status !== 'indexed' && !processingIds.has(p.id)).every((p) => selectedPaperIds.has(p.id)) ? (
+                    {allSelected ? (
                       <CheckSquare className="w-3.5 h-3.5 text-indigo-500" />
                     ) : (
                       <Square className="w-3.5 h-3.5" />
                     )}
                   </button>
                 </th>
-                <th className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-12">序号</th>
-                <th className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs">标题</th>
-                <th className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-16">年份</th>
-                <th className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-24">状态</th>
-                <th className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-20">本地路径</th>
-                <th className="text-right px-4 py-2.5 font-medium text-gray-500 text-xs w-16">评分</th>
-                <th className="text-center px-4 py-2.5 font-medium text-gray-500 text-xs w-36">操作</th>
+                <th scope="col" className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-12">序号</th>
+                <th scope="col" className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs">标题</th>
+                <th scope="col" className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-16">年份</th>
+                <th scope="col" className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-24">状态</th>
+                <th scope="col" className="text-left px-4 py-2.5 font-medium text-gray-500 text-xs w-20">本地 PDF</th>
+                <th scope="col" className="text-right px-4 py-2.5 font-medium text-gray-500 text-xs w-16">评分</th>
+                <th scope="col" className="text-center px-4 py-2.5 font-medium text-gray-500 text-xs w-36">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
               {paperList.map((paper, idx) => {
-                const statusInfo = STATUS_CONFIG[paper.status] || STATUS_CONFIG.metadata_only;
-                const hasPdf = !!paper.local_pdf_path;
+                const hasPdf = paper.has_pdf;
+                const statusInfo = paper.status === 'pdf_downloaded' && !hasPdf
+                  ? { label: 'PDF 已缺失', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
+                  : STATUS_CONFIG[paper.status] || STATUS_CONFIG.metadata_only;
                 const isIndexed = paper.status === 'indexed';
-                const isProcessing = processingIds.has(paper.id) || (paper.pipeline_step && paper.pipeline_step !== 'done' && paper.pipeline_step !== 'failed');
+                const isProcessing = startingIds.has(paper.id) || paper.is_processing;
                 const hasError = !!paper.pipeline_error;
                 const stepLabel = paper.pipeline_step ? STEP_LABELS[paper.pipeline_step] || paper.pipeline_step : null;
                 const isErrorExpanded = expandedErrors.has(paper.id);
                 return (
-                  <>
-                    <tr key={paper.id} className="hover:bg-gray-50 transition-colors group">
+                  <Fragment key={paper.id}>
+                    <tr className="hover:bg-gray-50 transition-colors group">
                       <td className="text-center px-3 py-2.5">
                         {!isIndexed && !isProcessing && (
                           <button
@@ -364,7 +320,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-gray-400 text-xs tabular-nums">
-                        {idx + 1}
+                        {offset + idx + 1}
                       </td>
                       <td className="px-4 py-2.5 max-w-md">
                         <button
@@ -374,12 +330,9 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                           <div className="truncate text-xs text-gray-800 group-hover:text-indigo-600 leading-relaxed transition-colors" title={paper.title}>
                             {paper.title}
                           </div>
-                          {paper.journal && (
-                            <div className="text-[10px] text-gray-400 italic mt-0.5 truncate">
-                              {paper.journal}
-                            </div>
-                          )}
                         </button>
+                        <div className="mt-0.5 text-[11px] text-gray-600 break-words">期刊：{paper.journal?.trim() || '未提供'}</div>
+                        {paper.doi && <div className="text-[11px] mt-0.5"><DoiLink doi={paper.doi} /></div>}
                       </td>
                       <td className="px-4 py-2.5 text-gray-500 text-xs tabular-nums">
                         {paper.year || '—'}
@@ -398,7 +351,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                           {hasError && !isProcessing && (
                             <span className="text-[10px] text-red-500 flex items-center gap-0.5">
                               <AlertCircle className="w-2.5 h-2.5" />
-                              错误
+                              {paper.pipeline_step === 'needs_pdf' ? '待上传 PDF' : '处理失败'}
                             </span>
                           )}
                         </div>
@@ -408,7 +361,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                           <span className="flex items-center gap-1 text-[10px] text-gray-500">
                             <FolderOpen className="w-3 h-3 text-emerald-500 shrink-0" />
                             <span className="truncate max-w-[80px]" title={paper.local_pdf_path || ''}>
-                              {paper.local_pdf_path?.split('/').pop()}
+                              {paper.local_pdf_path?.split(/[\\/]/).pop()}
                             </span>
                           </span>
                         ) : (
@@ -425,11 +378,12 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 mx-auto" />
                         ) : (
                           <div className="flex items-center justify-center gap-1">
-                            {!hasPdf && (
+                            {(!hasPdf || paper.pipeline_step === 'failed') && (
                               <button
                                 onClick={() => handleUploadClick(paper.id)}
                                 className="p-1 rounded-md text-gray-400 hover:text-blue-600 hover:bg-blue-50 transition-colors"
-                                title="手动上传 PDF 文件"
+                                aria-label={`上传 PDF：${paper.title}`}
+                                title={hasPdf ? '替换 PDF 文件' : '手动上传 PDF 文件'}
                               >
                                 <Upload className="w-3.5 h-3.5" />
                               </button>
@@ -440,20 +394,25 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                               title="触发处理：下载PDF → 解析 → 切块 → 索引"
                             >
                               <Play className="w-3 h-3" />
-                              {paper.status === 'metadata_only' ? '处理' : '重试'}
+                              {paper.status === 'metadata_only' && !hasError ? '处理' : '重试'}
                             </button>
-                            {hasError && (
-                              <button
-                                onClick={() => toggleError(paper.id)}
-                                className="p-1 rounded-md text-red-400 hover:text-red-600 hover:bg-red-50 transition-colors"
-                                title="查看错误详情"
-                              >
-                                <AlertCircle className="w-3 h-3" />
-                              </button>
-                            )}
                           </div>
                         )}
                         <div className="flex items-center justify-center gap-0.5 mt-1">
+                          {hasError && !isProcessing && (
+                            <button onClick={() => toggleError(paper.id)}
+                              className="p-1 rounded-md text-red-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                              title="查看处理详情" aria-label={`查看处理详情：${paper.title}`} aria-expanded={isErrorExpanded}>
+                              <AlertCircle className="w-3 h-3" />
+                            </button>
+                          )}
+                          {isIndexed && !isProcessing && (
+                            <button onClick={() => handleUploadClick(paper.id)}
+                              className="p-1 rounded-md text-gray-400 hover:text-blue-600 hover:bg-blue-50 transition-colors"
+                              title="替换 PDF 文件" aria-label={`替换 PDF：${paper.title}`}>
+                              <Upload className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             onClick={() => toggleSource(paper.id)}
                             className="p-1 rounded-md text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors"
@@ -463,7 +422,8 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                           </button>
                           <button
                             onClick={() => handleDelete(paper)}
-                            className="p-1 rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                            disabled={isProcessing}
+                            className="p-1 rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-40 transition-colors"
                             title="删除文献"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -478,7 +438,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                             <XCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                             <div className="flex-1 min-w-0">
                               <div className="text-[11px] font-medium text-red-700 mb-0.5">
-                                处理错误 {stepLabel ? `（${stepLabel}）` : ''}
+                                处理详情
                               </div>
                               <div className="text-[11px] text-red-600 break-all">
                                 {paper.pipeline_error}
@@ -501,7 +461,7 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
                         </td>
                       </tr>
                     )}
-                  </>
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -509,11 +469,22 @@ export function LibraryPage({ onSelectPaper }: LibraryPageProps) {
         </div>
       )}
 
-      {/* 总数 */}
-      {paperList.length > 0 && (
-        <div className="text-xs text-gray-400 mt-3 text-right">
-          共 {paperList.length} 条
-        </div>
+      {total > 0 && (
+        <nav aria-label="文献库分页" className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span role="status" className="text-gray-600">共 {total} 篇 · 第 {page} / {pageCount} 页</span>
+          <div className="flex gap-2">
+            <button type="button" aria-disabled={page <= 1 || papers.isPlaceholderData}
+              onClick={() => { if (page > 1 && !papers.isPlaceholderData) onPageChange(page - 1); }}
+              className="rounded-lg border border-gray-300 px-3 py-2 text-gray-700 aria-disabled:opacity-40">
+              上一页
+            </button>
+            <button type="button" aria-disabled={page >= pageCount || papers.isPlaceholderData}
+              onClick={() => { if (page < pageCount && !papers.isPlaceholderData) onPageChange(page + 1); }}
+              className="rounded-lg border border-gray-300 px-3 py-2 text-gray-700 aria-disabled:opacity-40">
+              下一页
+            </button>
+          </div>
+        </nav>
       )}
 
       {/* 隐藏的文件选择器 */}
@@ -584,9 +555,11 @@ function SourceDataView({ paper, onClose }: { paper: Paper; onClose: () => void 
         {visibleFields.map(([label, value]) => (
           <div key={label} className="flex items-baseline gap-1.5">
             <span className="text-[10px] text-gray-400 shrink-0">{label}:</span>
-            <span className="text-[11px] text-gray-700 break-all" title={String(value)}>
-              {String(value).length > 80 ? String(value).slice(0, 80) + '...' : String(value)}
-            </span>
+            {label === 'DOI' ? <span className="text-[11px] min-w-0"><DoiLink doi={paper.doi} /></span> : (
+              <span className="text-[11px] text-gray-700 break-all" title={String(value)}>
+                {String(value).length > 80 ? String(value).slice(0, 80) + '...' : String(value)}
+              </span>
+            )}
           </div>
         ))}
       </div>

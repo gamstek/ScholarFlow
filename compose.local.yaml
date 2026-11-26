@@ -1,0 +1,20 @@
+# Opt-in workspace mode using an installed ScholarFlow runtime image.
+services:
+  app:
+    pull_policy: never
+    env_file:
+      - path: ./.env.local
+        required: false
+    volumes:
+      - type: bind
+        source: ./app
+        target: /app/app
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./frontend/dist
+        target: /app/frontend/dist
+        read_only: true
+        bind:
+          create_host_path: false

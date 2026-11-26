@@ -254,16 +254,23 @@ HF_HUB_OFFLINE=1                      # 1=离线加载，不联网验证
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/papers` | 文献库列表（支持分页/状态/评分过滤） |
+| `GET` | `/papers` | 文献库列表（`limit`/`offset` 分页；`total` 为符合筛选的总条数） |
 | `GET` | `/papers/{id}` | 文献详情（完整元数据 + 处理状态） |
 | `GET` | `/papers/{id}/text` | 文献全文（chunks 拼接） |
-| `GET` | `/papers/{id}/pdf` | 下载 PDF 原文 |
+| `GET` | `/papers/{id}/pdf` | 在线预览 PDF；加 `?download=1` 按「年份-期刊名-文章名.pdf」下载 |
 | `GET` | `/papers/{id}/chunks` | 文本块列表 |
-| `POST` | `/papers/import` | 文献入库（仅 metadata） |
+| `POST` | `/papers/import` | 文献入库并自动触发全文处理 |
+| `POST` | `/papers/import-batch` | 批量入库并自动触发全文处理 |
 | `POST` | `/papers/upload-pdf` | 独立上传 PDF 入库（自动触发流水线） |
 | `POST` | `/papers/{id}/process` | 触发后台流水线（下载→解析→切块→索引） |
 | `POST` | `/papers/{id}/upload-pdf` | 为已有文献上传 PDF |
 | `DELETE` | `/papers/{id}` | 删除文献（含数据库记录+本地文件） |
+
+已入库的文献可以在文献库翻页查看。已有 PDF 的文献可直接预览，索引完成后可用于文献问答。旧记录如果卡在中间步骤，可在文献库选择「重试」；没有可下载的开放全文时，可为该记录手动上传 PDF。
+
+当原站不能下载、而 OpenAlex 收录了对应 PDF 时，可在 `.env` 配置 `OPENALEX_API_KEY` 启用备用下载。密钥从 [OpenAlex 设置页](https://openalex.org/settings/api-key) 获取，下载使用该账号的 API 额度。更新环境后在文献库重试即可。
+
+本机从源码运行时，可用 `docker compose -f compose.yaml -f compose.local.yaml up -d --no-deps app`，复用本地应用镜像并加载当前 `app/` 与 `frontend/dist/`（前端可在 `frontend` 下运行 `npm run build` 生成）。如需让普通 `docker compose up` 自动加载同样配置，可在项目根目录创建 `compose.override.yaml`，让 `services.app` 通过 `extends` 引用 `compose.local.yaml` 里的 `app`。此模式还会读取 Git 忽略的 `.env.local`，其中的 `OPENALEX_API_KEY` 优先于 `.env`；容器重建也会加载该密钥。
 
 ### Agent 对话
 

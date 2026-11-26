@@ -18,26 +18,43 @@ pdf_resolver.py
 
 from __future__ import annotations
 
+import asyncio
 import shutil
-import ssl
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, urlsplit
 
+import httpx
 from sqlalchemy import text as sa_text
 
+from app.config import get_config
+from app.harvest.literature._osf_preprint import OsfPrimaryFile, osf_preprint_id, osf_primary_file
+from app.harvest.literature._pmc_archive import archive_pdf_urls, linked_pmcid, normalize_pmcid
+from app.harvest.literature._public_pdf_http import describe_http_failure, open_public_pdf_response
+from app.harvest.literature.europe_pmc_client import extract_pdf_url
+from app.harvest.literature.openalex_client import is_openalex_content_pdf, openalex_cached_pdf_url, openalex_pdf_urls
+from app.services.paper_jobs import active_pipelines
 from app.storage.database import async_session_factory, init_db
 from app.storage.file_store import (
     calculate_sha256,
+    existing_file,
     get_pdf_path,
     get_relative_path,
     is_probably_pdf,
 )
-from app.storage.repositories import PaperRepository
+from app.storage.repositories import PaperRepository, matching_paper_identifiers, paper_identifiers
+
+
+class PdfLandingPage(ValueError):
+    """提供的链接返回文献网页，没有返回 PDF。"""
+
+
+class PdfAccessDenied(RuntimeError):
+    """来源拒绝自动下载，用户可上传已取得的文件。"""
 
 
 @dataclass
@@ -54,7 +71,7 @@ class PdfDownloadResult:
 
         status:
             状态字符串。
-            success / skipped / failed / not_pdf / no_url
+            success / replaced / skipped / failed / not_pdf / no_url
 
         message:
             说明信息。
@@ -88,8 +105,8 @@ class OpenAccessPdfResolver:
 
     当前支持：
     1. 使用数据库中的 pdf_url；
-    2. 如果有 PMCID，尝试 Europe PMC PDF 渲染链接；
-    3. 如果有 PMCID，尝试 PMC PDF 链接。
+    2. 通过 NCBI 关联 PMID 与 PMCID，从官方开放数据集获取 PDF；
+    3. 从开放全文元数据找其他公开来源。
 
     注意：
         不是所有开放获取记录都一定能直接下载 PDF。
@@ -132,11 +149,6 @@ class OpenAccessPdfResolver:
 
         self.paper_repo = PaperRepository()
 
-        # 创建不验证证书的 SSL 上下文（解决 Windows 证书链问题）
-        self._ssl_context = ssl.create_default_context()
-        self._ssl_context.check_hostname = False
-        self._ssl_context.verify_mode = ssl.CERT_NONE
-
     async def list_candidate_papers(
         self,
         limit: int = 20,
@@ -145,16 +157,14 @@ class OpenAccessPdfResolver:
         """
         从数据库中筛选可以尝试下载 PDF 的文献。
 
-        筛选条件：
-            1. is_open_access = 1；
-            2. 有 pdf_url 或 pmcid；
-            3. 默认跳过已经有 local_pdf_path 的文献。
+        有直链或可查询的文献编号即可尝试，开放性由实际来源决定。
+        默认跳过已有本地路径的文献。
         """
         await init_db()
 
         conditions = [
-            "is_open_access = 1",
-            "(pdf_url IS NOT NULL AND pdf_url != '' OR pmcid IS NOT NULL AND pmcid != '')",
+            "(NULLIF(pdf_url, '') IS NOT NULL OR NULLIF(pmcid, '') IS NOT NULL "
+            "OR NULLIF(pmid, '') IS NOT NULL OR NULLIF(doi, '') IS NOT NULL)",
         ]
 
         if not include_already_downloaded:
@@ -171,7 +181,7 @@ class OpenAccessPdfResolver:
                     SELECT *
                     FROM papers
                     WHERE {where_sql}
-                    ORDER BY domain_score DESC, year DESC, id ASC
+                    ORDER BY is_open_access DESC, domain_score DESC, year DESC, id ASC
                     LIMIT :limit;
                     """
                 ),
@@ -201,7 +211,7 @@ class OpenAccessPdfResolver:
         doi = paper.get("doi")
         existing_local_pdf_path = paper.get("local_pdf_path")
 
-        if existing_local_pdf_path and not overwrite:
+        if existing_file(existing_local_pdf_path) and not overwrite:
             return PdfDownloadResult(
                 paper_id=paper_id,
                 success=True,
@@ -210,76 +220,231 @@ class OpenAccessPdfResolver:
                 local_pdf_path=existing_local_pdf_path,
             )
 
-        candidate_urls = self.build_candidate_pdf_urls(paper)
-
-        if not candidate_urls:
-            return PdfDownloadResult(
-                paper_id=paper_id,
-                success=False,
-                status="no_url",
-                message="没有可用于下载的 PDF URL 或 PMCID。",
-            )
-
         final_pdf_path = get_pdf_path(
             paper_id=paper_id,
             title=title,
             doi=doi,
         )
+        replacing = bool(existing_local_pdf_path or paper.get("local_text_path") or
+                         paper.get("status") in {"parsed", "chunked", "indexed"})
+        if replacing:
+            # Keep the current PDF and text visible while preparing another indexed revision.
+            final_pdf_path = final_pdf_path.with_name(f"paper_{paper_id}_{uuid.uuid4().hex}.pdf")
 
-        last_message = ""
-
-        for url in candidate_urls:
-            try:
-                temp_pdf_path = self._download_url_to_temp_file(url)
-
-                if not is_probably_pdf(temp_pdf_path):
-                    last_message = f"URL 返回内容不是 PDF：{url}"
-                    temp_pdf_path.unlink(missing_ok=True)
+        attempted: set[tuple[str, bool]] = set()
+        errors: list[str] = []
+        discovery_errors: list[str] = []
+        access_denials: list[str] = []
+        landing_pages: list[str] = []
+        osf_primary = None
+        osf_notice = None
+        archive_notice = None
+        archive_checked = False
+        openalex_checked = False
+        cached_pdf = None
+        for source in ("given", "osf", "archive", "discovery", "openalex_cache"):
+            if source == "given":
+                candidate_urls = self.build_candidate_pdf_urls(paper)
+            elif source == "osf":
+                osf_primary, lookup_errors = await self._discover_osf_primary_file(paper)
+                discovery_errors.extend(lookup_errors)
+                if osf_primary and osf_primary.file_type not in (None, "pdf"):
+                    kind = "DOCX（Word）" if osf_primary.file_type == "docx" else osf_primary.file_type.upper()
+                    osf_notice = f"OSF 此版本的公开主文件为 {kind}，其他来源未查到同版本 PDF。"
+                    candidate_urls = []
+                else:
+                    candidate_urls = [osf_primary.download_url] if osf_primary and osf_primary.download_url else []
+            elif source == "archive":
+                paper, candidate_urls, archive_notice, lookup_errors = await self._discover_pmc_archive(paper)
+                archive_checked = archive_notice is not None
+                discovery_errors.extend(lookup_errors)
+            elif source == "discovery":
+                candidate_urls, lookup_errors, cached_pdf = await self._discover_pdf_urls(paper)
+                discovery_errors.extend(lookup_errors)
+                identifiers = paper_identifiers(paper.get("doi"), paper.get("pmid"))
+                openalex_checked = bool(identifiers) and not any(error.startswith("OpenAlex ") for error in lookup_errors)
+                if osf_primary:
+                    # 已核实 DOI 落地页的官方主文件，仍保留其他仓储的 PDF 入口。
+                    candidate_urls = [url for url in candidate_urls if not url.startswith(("https://doi.org/", "http://doi.org/", "https://dx.doi.org/"))]
+            else:
+                if not cached_pdf:
                     continue
-
-                file_size = temp_pdf_path.stat().st_size
-
-                if file_size < self.min_pdf_size_bytes:
-                    last_message = (
-                        f"PDF 文件过小，疑似错误页：{url}，"
-                        f"size={file_size}"
-                    )
-                    temp_pdf_path.unlink(missing_ok=True)
+                api_key = get_config().openalex_api_key
+                if not api_key:
+                    access_denials.append("OpenAlex 收录了该文献的 PDF；在 .env 配置 OPENALEX_API_KEY 后可重试。")
                     continue
+                candidate_urls = [cached_pdf]
 
-                final_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(temp_pdf_path), str(final_pdf_path))
+            for url in candidate_urls:
+                authenticated = source == "openalex_cache"
+                attempt_key = (url, authenticated)
+                if attempt_key in attempted:
+                    continue
+                attempted.add(attempt_key)
+                temp_path = None
+                try:
+                    if authenticated:
+                        temp_path = await asyncio.to_thread(self._download_url_to_temp_file, url, openalex_key=api_key)
+                    else:
+                        temp_path = await asyncio.to_thread(self._download_url_to_temp_file, url)
+                    file_size = temp_path.stat().st_size
+                    if file_size < self.min_pdf_size_bytes or not is_probably_pdf(temp_path):
+                        raise ValueError("返回的内容不是有效 PDF")
 
-                sha256 = calculate_sha256(final_pdf_path)
+                    sha256 = await asyncio.to_thread(calculate_sha256, temp_path)
+                    final_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(temp_path), str(final_pdf_path))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    try:
+                        host = urlsplit(url).hostname
+                    except ValueError:
+                        host = None
+                    if isinstance(exc, PdfLandingPage):
+                        details = landing_pages
+                    elif isinstance(exc, PdfAccessDenied):
+                        details = access_denials
+                    else:
+                        details = errors
+                    details.append(f"{host or '全文链接'}：{exc}")
+                    continue
+                finally:
+                    if temp_path is not None:
+                        temp_path.unlink(missing_ok=True)
+
                 relative_path = get_relative_path(final_pdf_path)
+                if replacing:
+                    # Import locally: pipeline_service uses this resolver for downloads.
+                    from app.services.pipeline_service import publish_replacement_pdf
 
-                await self.paper_repo.update_file_paths(
-                    paper_id=paper_id,
-                    local_pdf_path=relative_path,
-                    status="pdf_downloaded",
-                )
+                    async def set_step(step: str, _label: str) -> None:
+                        if paper_id in active_pipelines:
+                            active_pipelines[paper_id] = step
+                        await self.paper_repo.update_pipeline_progress(paper_id, step=step, clear_error=True)
 
+                    try:
+                        await publish_replacement_pdf(paper, final_pdf_path, set_step)
+                    except Exception as exc:
+                        message = f"替换 PDF 未完成：{exc}"
+                        await self.paper_repo.update_pipeline_progress(paper_id, step="failed", error=message)
+                        return PdfDownloadResult(paper_id=paper_id, success=False, status="failed", message=message)
+                else:
+                    await self.paper_repo.update_file_paths(
+                        paper_id=paper_id, local_pdf_path=relative_path, status="pdf_downloaded",
+                    )
                 return PdfDownloadResult(
-                    paper_id=paper_id,
-                    success=True,
-                    status="success",
-                    message="PDF 下载成功。",
-                    source_url=url,
-                    local_pdf_path=relative_path,
-                    file_size_bytes=file_size,
-                    sha256=sha256,
+                    paper_id=paper_id, success=True, status="replaced" if replacing else "success",
+                    message="新版 PDF 已下载并完成索引。" if replacing else "PDF 下载成功。",
+                    source_url=url, local_pdf_path=relative_path, file_size_bytes=file_size, sha256=sha256,
                 )
 
-            except Exception as exc:
-                last_message = f"下载失败：{url}；错误：{exc}"
-                continue
-
+        no_public_pdf = not errors and (bool(osf_notice) or (archive_checked and openalex_checked) or not discovery_errors)
+        details = [notice for notice in (osf_notice, archive_notice) if notice] + access_denials + errors + discovery_errors + landing_pages
         return PdfDownloadResult(
             paper_id=paper_id,
             success=False,
-            status="failed",
-            message=last_message or "所有候选 URL 均下载失败。",
+            status="no_url" if no_public_pdf else "failed",
+            message="；".join(dict.fromkeys(details)) or "未找到可下载的开放获取 PDF。",
         )
+
+    async def _discover_osf_primary_file(self, paper: dict[str, Any]) -> tuple[OsfPrimaryFile | None, list[str]]:
+        doi = paper.get("doi")
+        if not osf_preprint_id(doi):
+            return None, []
+        try:
+            async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": self.user_agent}) as client:
+                return await osf_primary_file(client, doi), []
+        except (httpx.HTTPError, ValueError) as exc:
+            return None, [f"OSF 主文件查询失败（{describe_http_failure(exc)}）"]
+
+    async def _discover_pmc_archive(self, paper: dict[str, Any]) -> tuple[dict, list[str], str | None, list[str]]:
+        ids = paper_identifiers(paper.get("doi"), paper.get("pmid"), paper.get("pmcid"))
+        pmcid = normalize_pmcid(paper.get("pmcid"))
+        pmid = ids.get("pmid")
+        if not (pmcid or pmid):
+            return paper, [], None, []
+        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": self.user_agent}) as client:
+            if not pmcid and pmid:
+                try:
+                    pmcid = await linked_pmcid(client, pmid, get_config().pubmed_api_key)
+                except (httpx.HTTPError, ValueError) as exc:
+                    return paper, [], None, [f"NCBI 全文档案查询失败（{describe_http_failure(exc)}）"]
+                if not pmcid:
+                    return paper, [], "NCBI 未找到对应的 PMC 全文档案。", []
+                if not await self.paper_repo.fill_missing_pmcid(paper["id"], pmcid):
+                    return paper, [], None, ["NCBI 全文档案号与文献库中的记录冲突，未关联文件。"]
+                paper = {**paper, "pmcid": pmcid}
+            try:
+                urls = await archive_pdf_urls(client, pmcid, doi=ids.get("doi"), pmid=pmid)
+                notice = None if urls else "已找到 PMC 档案编号，但官方开放数据集未提供此文献的 PDF。"
+                return paper, urls, notice, []
+            except (httpx.HTTPError, ValueError) as exc:
+                return paper, [], None, [f"PMC 开放数据集查询失败（{describe_http_failure(exc)}）"]
+
+    async def _discover_pdf_urls(self, paper: dict[str, Any]) -> tuple[list[str], list[str], str | None]:
+        """查找与该文献身份一致的其他公开来源。"""
+        ids = paper_identifiers(paper.get("doi"), paper.get("pmid"), paper.get("pmcid"))
+        doi, pmid = ids.get("doi"), ids.get("pmid")
+        if not doi and not pmid:
+            return [], [], None
+        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": self.user_agent}) as client:
+            archive_errors = []
+
+            async def add_archive_candidates(urls: list[str], identity: dict[str, str]) -> None:
+                if identity.get("pmcid") and not ids.get("pmcid"):
+                    try:
+                        urls.extend(await archive_pdf_urls(client, identity["pmcid"], doi=doi, pmid=pmid))
+                    except (httpx.HTTPError, ValueError) as exc:
+                        # A secondary lookup must not discard a provider's direct links or cached PDF.
+                        archive_errors.append(f"PMC 开放数据集查询失败（{describe_http_failure(exc)}）")
+
+            async def europe_pmc():
+                query = f'DOI:"{doi}"' if doi else f"EXT_ID:{pmid} AND SRC:MED"
+                response = await client.get(
+                    "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                    params={"query": query, "resultType": "core", "format": "json", "pageSize": 3},
+                )
+                response.raise_for_status()
+                urls = []
+                for item in response.json().get("resultList", {}).get("result", []):
+                    identity = paper_identifiers(item.get("doi"), item.get("pmid") or item.get("id"), item.get("pmcid"))
+                    if not matching_paper_identifiers(ids, identity):
+                        continue
+                    if item.get("isOpenAccess") == "Y" and (pdf := extract_pdf_url(item)):
+                        urls.append(pdf)
+                    await add_archive_candidates(urls, identity)
+                return urls, None
+
+            async def openalex():
+                work_id = f"https://doi.org/{quote(doi)}" if doi else f"pmid:{pmid}"
+                response = await client.get(f"https://api.openalex.org/works/{work_id}")
+                if response.status_code == 404:
+                    return [], None
+                response.raise_for_status()
+                work = response.json()
+                work_ids = work.get("ids") or {}
+                identity = paper_identifiers(work.get("doi"), work_ids.get("pmid"), work_ids.get("pmcid"))
+                # The endpoint was addressed by DOI/PMID, but never accept conflicting returned identifiers.
+                if any(ids[field] != identity[field] for field in ids.keys() & identity.keys()):
+                    return [], None
+                urls = openalex_pdf_urls(work)
+                cached = openalex_cached_pdf_url(work) if matching_paper_identifiers(ids, identity) else None
+                await add_archive_candidates(urls, identity)
+                return urls, cached
+
+            results = await asyncio.gather(europe_pmc(), openalex(), return_exceptions=True)
+
+        urls, errors = [], []
+        cached_pdf = None
+        for provider, result in zip(("Europe PMC", "OpenAlex"), results):
+            if isinstance(result, (httpx.HTTPError, ValueError)):
+                errors.append(f"{provider} 开放全文查询失败（{describe_http_failure(result)}）")
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                source_urls, source_cache = result
+                urls.extend(source_urls)
+                cached_pdf = cached_pdf or source_cache
+        return urls, errors + list(dict.fromkeys(archive_errors)), cached_pdf
 
     async def download_batch(
         self,
@@ -308,11 +473,19 @@ class OpenAccessPdfResolver:
         results: list[PdfDownloadResult] = []
 
         for paper in papers:
-            result = await self.download_for_paper(
-                paper=paper,
-                overwrite=overwrite,
-            )
-            results.append(result)
+            paper_id = paper["id"]
+            if paper_id in active_pipelines:
+                results.append(PdfDownloadResult(paper_id, True, "skipped", "这篇文献正在处理。"))
+                continue
+            active_pipelines[paper_id] = "downloading_pdf"
+            try:
+                current = await self.paper_repo.get_paper(paper_id)
+                if current is None:
+                    results.append(PdfDownloadResult(paper_id, False, "failed", "文献记录不存在。"))
+                else:
+                    results.append(await self.download_for_paper(paper=current, overwrite=overwrite))
+            finally:
+                active_pipelines.pop(paper_id, None)
 
         return results
 
@@ -323,49 +496,16 @@ class OpenAccessPdfResolver:
         """
         根据文献信息构造候选 PDF URL。
 
-        优先级：
-            1. 数据库中的 pdf_url；
-            2. Europe PMC 的 PDF 渲染链接；
-            3. NCBI PMC 的 PDF 入口。
-
-        注意：
-            有些 URL 可能返回 HTML 页面，所以下载后必须校验 %PDF。
+        保留来源所提供的显式链接。PMCID 对应的文件由官方数据集发现。
         """
-        urls: list[str] = []
-
         pdf_url = paper.get("pdf_url")
-        pmcid = paper.get("pmcid")
-
-        if pdf_url:
-            urls.append(str(pdf_url))
-
-        if pmcid:
-            normalized_pmcid = normalize_pmcid(str(pmcid))
-
-            # Europe PMC PDF 渲染链接
-            urls.append(
-                f"https://europepmc.org/articles/{normalized_pmcid}?pdf=render"
-            )
-
-            # NCBI PMC PDF 入口
-            urls.append(
-                f"https://pmc.ncbi.nlm.nih.gov/articles/{normalized_pmcid}/pdf/"
-            )
-
-        # 去重，同时保持顺序
-        unique_urls: list[str] = []
-        seen = set()
-
-        for url in urls:
-            if url and url not in seen:
-                unique_urls.append(url)
-                seen.add(url)
-
-        return unique_urls
+        return [str(pdf_url)] if pdf_url else []
 
     def _download_url_to_temp_file(
         self,
         url: str,
+        *,
+        openalex_key: str | None = None,
     ) -> Path:
         """
         下载 URL 内容到临时文件。
@@ -380,83 +520,54 @@ class OpenAccessPdfResolver:
             "User-Agent": self.user_agent,
             "Accept": "application/pdf,application/octet-stream,*/*",
         }
-
-        last_error: Optional[Exception] = None
-
-        for attempt in range(1, self.max_retries + 1):
-            temp_file = tempfile.NamedTemporaryFile(
-                delete=False,
-                suffix=".pdf",
-            )
-            temp_path = Path(temp_file.name)
-
-            try:
-                request = urllib.request.Request(
-                    url=url,
-                    headers=headers,
-                    method="GET",
-                )
-
-                with urllib.request.urlopen(
-                    request,
-                    timeout=self.timeout,
-                    context=self._ssl_context,
-                ) as response:
-                    status_code = response.status
-
-                    if status_code < 200 or status_code >= 300:
-                        raise RuntimeError(
-                            f"HTTP 状态码异常：{status_code}"
-                        )
-
-                    with temp_file:
-                        while True:
-                            chunk = response.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            temp_file.write(chunk)
-
+        if openalex_key:
+            if not is_openalex_content_pdf(url):
+                raise ValueError("OpenAlex API Key 只能用于官方 PDF 下载端点。")
+            headers["Authorization"] = f"Bearer {openalex_key}"
+        # 同一 IP 可能服务多个 HTTPS 域名，禁止跨域名重用已握手的连接。
+        limits = httpx.Limits(max_keepalive_connections=0)
+        with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=min(8, self.timeout)), limits=limits) as client:
+            attempts = 1 if openalex_key else max(1, self.max_retries)
+            for attempt in range(1, attempts + 1):
+                temp_path = None
+                try:
+                    with open_public_pdf_response(client, url, headers) as response:
+                        chunks = response.iter_bytes(64 * 1024)
+                        first = next(chunks, b"")
+                        content_type = response.headers.get("content-type", "").lower()
+                        if not first.startswith(b"%PDF") and (
+                            "text/html" in content_type
+                            or first.lstrip().lower().startswith((b"<!doctype html", b"<html"))
+                        ):
+                            raise PdfLandingPage("该链接只返回文献网页，未提供 PDF 文件。")
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as file:
+                            temp_path = Path(file.name)
+                            file.write(first)
+                            for chunk in chunks:
+                                file.write(chunk)
+                except (OSError, ValueError, httpx.HTTPError) as exc:
+                    if temp_path is not None:
+                        temp_path.unlink(missing_ok=True)
+                    retryable = isinstance(exc, httpx.RequestError) or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and (exc.response.status_code == 429 or exc.response.status_code >= 500)
+                    )
+                    if retryable and attempt < attempts:
+                        time.sleep(self.retry_sleep * attempt)
+                        continue
+                    if isinstance(exc, httpx.HTTPError):
+                        reason = describe_http_failure(exc)
+                        final_host = exc.request.headers.get("host") or exc.request.url.host
+                        if final_host and final_host != urlsplit(url).hostname:
+                            reason = f"{reason}（{final_host}）"
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+                            if openalex_key:
+                                raise PdfAccessDenied(f"OpenAlex 未授权下载（HTTP {exc.response.status_code}），请检查 API Key 是否已激活。") from exc
+                            raise PdfAccessDenied(f"来源拒绝自动下载：{reason}") from exc
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429 and openalex_key:
+                            raise RuntimeError("OpenAlex 下载接口限流或额度不足，请检查 API 用量。") from exc
+                        raise RuntimeError(reason) from exc
+                    raise
+                assert temp_path is not None
                 return temp_path
-
-            except (
-                urllib.error.URLError,
-                urllib.error.HTTPError,
-                TimeoutError,
-                RuntimeError,
-            ) as exc:
-                last_error = exc
-                temp_file.close()
-                temp_path.unlink(missing_ok=True)
-
-                if attempt < self.max_retries:
-                    time.sleep(self.retry_sleep * attempt)
-                else:
-                    break
-
-        raise RuntimeError(
-            f"URL 下载失败，已重试 {self.max_retries} 次。"
-            f"最后错误：{last_error}"
-        )
-
-
-def normalize_pmcid(pmcid: str) -> str:
-    """
-    标准化 PMCID。
-
-    输入可能是：
-        11923967
-        PMC11923967
-
-    输出统一为：
-        PMC11923967
-    """
-    value = pmcid.strip()
-
-    if not value:
-        return value
-
-    if value.upper().startswith("PMC"):
-        number_part = value[3:]
-        return f"PMC{number_part}"
-
-    return f"PMC{value}"
+        raise RuntimeError("PDF 下载未完成。")

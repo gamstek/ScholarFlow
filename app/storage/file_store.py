@@ -100,6 +100,21 @@ def build_pdf_filename(
     return f"paper_{paper_id}_{title_part}.pdf"
 
 
+def build_pdf_download_name(paper: dict[str, Any]) -> str:
+    """浏览器下载名；不影响库内文件名和已有记录。"""
+    parts = []
+    for field, limit in (("year", 4), ("journal", 60), ("title", 100)):
+        value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', " ", str(paper.get(field) or ""))
+        value = " ".join(value.split())[:limit].strip(" .")
+        if value:
+            parts.append(value)
+    stem = "-".join(parts) or f"paper_{paper['id']}"
+    stem = stem.encode("utf-16-le")[:360].decode("utf-16-le", errors="ignore").rstrip(" .")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", stem.split(".")[0], re.IGNORECASE):
+        stem = f"_{stem}"
+    return f"{stem}.pdf"
+
+
 def build_text_filename(
     paper_id: int,
     title: str,
@@ -252,7 +267,7 @@ def get_relative_path(file_path: Path) -> str:
         2. 项目整体移动时不容易失效。
     """
     try:
-        return str(file_path.resolve().relative_to(PROJECT_ROOT.resolve()))
+        return file_path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
     except ValueError:
         return str(file_path.resolve())
 
@@ -272,9 +287,17 @@ def resolve_project_path(path_value: str | Path) -> Path:
     返回：
         Path 绝对路径。
     """
-    path = Path(path_value)
+    path = Path(str(path_value).replace("\\", "/"))
 
     if path.is_absolute():
         return path
 
     return PROJECT_ROOT / path
+
+
+def existing_file(path_value: str | Path | None) -> Path | None:
+    if path_value:
+        path = resolve_project_path(path_value)
+        if path.is_file():
+            return path
+    return None

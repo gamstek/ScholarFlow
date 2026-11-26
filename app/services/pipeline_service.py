@@ -15,11 +15,15 @@ pipeline_service.py
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
+import os
+import threading
 from dataclasses import asdict
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Awaitable, Callable
 
 from app.document.chunker import SectionBasedChunker
 from app.document.pdf_parser import PdfParser
@@ -28,17 +32,19 @@ from app.harvest.harvester import LiteratureHarvester, report_to_dict, search_re
 from app.harvest.literature.pdf_resolver import OpenAccessPdfResolver
 from app.rag.embedder import DEFAULT_EMBEDDING_MODEL, TextEmbedder
 from app.rag.vector_store import FaissVectorStore
-from app.storage.database import async_session_factory, init_db
+from app.storage.database import INDEX_DIR, TEXTS_DIR, async_session_factory, init_db
 from app.storage.file_store import (
+    existing_file,
     get_relative_path,
     get_text_path,
     load_json,
     resolve_project_path,
     save_json,
 )
-from app.storage.repositories import ChunkRepository, PaperRepository
+from app.storage.models import Chunk, Paper
+from app.storage.repositories import PaperRepository
 
-from sqlalchemy import text as sa_text, bindparam
+from sqlalchemy import bindparam, delete, select, text as sa_text, update
 
 
 # ============================================================
@@ -230,12 +236,13 @@ async def import_single_paper_service(
         crawl_task_id=None,
     )
 
+    paper = await paper_repo.get_paper(paper_id)
     return {
         "paper_id": paper_id,
-        "title": title,
+        "title": paper["title"] if paper else title,
         "doi": doi,
-        "status": "metadata_only",
-        "message": "论文 metadata 已入库。可调用 /papers/{id}/process 触发完整流水线。",
+        "status": paper["status"] if paper else "metadata_only",
+        "message": "文献已入库。",
     }
 
 
@@ -253,18 +260,11 @@ async def download_open_access_pdfs_service(
     """
     resolver = OpenAccessPdfResolver()
 
-    candidates = await resolver.list_candidate_papers(
+    results = await resolver.download_batch(
         limit=limit,
+        overwrite=overwrite,
         include_already_downloaded=include_already_downloaded,
     )
-
-    # 只查一次候选，避免 download_batch 内部重复查询
-    results = []
-    for candidate in candidates:
-        result = await resolver.download_for_paper(candidate, overwrite=overwrite)
-        results.append(result)
-        if len(results) >= limit:
-            break
 
     result_dicts = [asdict(result) for result in results]
 
@@ -287,7 +287,7 @@ async def download_open_access_pdfs_service(
     )
 
     return {
-        "candidate_count": len(candidates),
+        "candidate_count": len(results),
         "processed_count": len(results),
         "success_count": success_count,
         "skipped_count": skipped_count,
@@ -350,71 +350,33 @@ async def list_pdf_parse_candidates(
     return [dict(row._mapping) for row in rows]
 
 
-async def parse_single_pdf_service(
-    paper: dict[str, Any],
-    parser: PdfParser,
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """
-    解析单篇 PDF，保存 JSON，并更新 papers 表。
-    """
-    paper_id = int(paper["id"])
-    title = str(paper["title"])
-    doi = paper.get("doi")
-    local_pdf_path = paper.get("local_pdf_path")
-    local_text_path = paper.get("local_text_path")
+class EmptyPdfText(ValueError):
+    pass
 
-    if not local_pdf_path:
-        return {
-            "paper_id": paper_id,
-            "success": False,
-            "status": "no_pdf_path",
-            "message": "local_pdf_path 为空。",
-        }
 
-    if local_text_path and not overwrite:
-        return {
-            "paper_id": paper_id,
-            "success": True,
-            "status": "skipped",
-            "message": "该文献已有解析文本，跳过。",
-            "local_text_path": local_text_path,
-        }
+def _parse_pdf_snapshot(paper: dict[str, Any], pdf_path: Path, parser: PdfParser) -> dict[str, Any]:
+    """Build a snapshot without changing the published record or its files."""
+    title = paper["title"]
+    # PyMuPDF does not support simultaneous calls from separate threads.
+    with _PDF_PARSE_LOCK:
+        parsed_document = parser.parse(pdf_path)
+        parsed_dict = parser.to_dict(parsed_document)
+    if not parsed_dict["full_text"].strip():
+        raise EmptyPdfText("PDF 中没有可提取的文字，请上传含文字层的版本。")
 
-    pdf_path = resolve_project_path(local_pdf_path)
-
-    if not pdf_path.exists():
-        return {
-            "paper_id": paper_id,
-            "success": False,
-            "status": "pdf_not_found",
-            "message": f"PDF 文件不存在：{pdf_path}",
-        }
-
-    parsed_document = parser.parse(pdf_path)
-    parsed_dict = parser.to_dict(parsed_document)
-
-    # 从 PDF metadata 中提取标题，并同步到 papers 表
     pdf_meta_title = (parsed_dict.get("metadata") or {}).get("title")
-    if pdf_meta_title and isinstance(pdf_meta_title, str):
+    if paper.get("source") == "manual_upload" and isinstance(pdf_meta_title, str):
         pdf_meta_title = html.unescape(pdf_meta_title).strip()
         # 只保留合理的标题（去除非打印字符、控制字符）
         pdf_meta_title = "".join(ch for ch in pdf_meta_title if ch.isprintable() or ch in "\n\r\t")
-        if pdf_meta_title and pdf_meta_title != title:
-            await paper_repo.update_title(paper_id, pdf_meta_title)
-            title = pdf_meta_title  # 后续 JSON 输出也用 PDF 标题
+        if pdf_meta_title:
+            title = pdf_meta_title
 
-    sections = parse_sections_from_pages(
-        pages=parsed_dict["pages"],
-    )
-
-    section_dicts = sections_to_dicts(sections)
-
-    output_data = {
+    return {
         "paper": {
-            "id": paper_id,
+            "id": paper["id"],
             "title": title,
-            "doi": doi,
+            "doi": paper.get("doi"),
             "pmid": paper.get("pmid"),
             "pmcid": paper.get("pmcid"),
             "year": paper.get("year"),
@@ -424,40 +386,50 @@ async def parse_single_pdf_service(
             "pdf_url": paper.get("pdf_url"),
         },
         "pdf": {
-            "local_pdf_path": local_pdf_path,
+            "local_pdf_path": get_relative_path(pdf_path),
             "page_count": parsed_dict["page_count"],
             "metadata": parsed_dict["metadata"],
         },
         "pages": parsed_dict["pages"],
-        "sections": section_dicts,
+        "sections": sections_to_dicts(parse_sections_from_pages(pages=parsed_dict["pages"])),
         "full_text": parsed_dict["full_text"],
     }
 
-    output_path = get_text_path(
-        paper_id=paper_id,
-        title=title,
-        doi=doi,
-    )
 
-    save_json(
-        data=output_data,
-        output_path=output_path,
-    )
+async def parse_single_pdf_service(
+    paper: dict[str, Any], parser: PdfParser, overwrite: bool = False,
+) -> dict[str, Any]:
+    """解析单篇 PDF，保存 JSON，并更新 papers 表。"""
+    paper_id = int(paper["id"])
+    local_pdf_path = paper.get("local_pdf_path")
+    local_text_path = paper.get("local_text_path")
+
+    if not local_pdf_path:
+        return {"paper_id": paper_id, "success": False, "status": "no_pdf_path", "message": "local_pdf_path 为空。"}
+    if existing_file(local_text_path) and not overwrite:
+        return {"paper_id": paper_id, "success": True, "status": "skipped",
+                "message": "该文献已有解析文本，跳过。", "local_text_path": local_text_path}
+    pdf_path = resolve_project_path(local_pdf_path)
+    if not pdf_path.is_file():
+        return {"paper_id": paper_id, "success": False, "status": "pdf_not_found", "message": f"PDF 文件不存在：{pdf_path}"}
+    try:
+        output_data = await asyncio.to_thread(_parse_pdf_snapshot, paper, pdf_path, parser)
+    except EmptyPdfText as exc:
+        return {"paper_id": paper_id, "success": False, "status": "no_text", "message": str(exc)}
+
+    title = output_data["paper"]["title"]
+    output_path = get_text_path(paper_id=paper_id, title=title, doi=paper.get("doi"))
+    save_json(data=output_data, output_path=output_path)
 
     relative_text_path = get_relative_path(output_path)
 
     paper_repo = PaperRepository()
+    if title != paper["title"]:
+        await paper_repo.update_title(paper_id, title)
     await paper_repo.update_file_paths(
         paper_id=paper_id,
         local_text_path=relative_text_path,
         status="parsed",
-    )
-
-    total_chars = len(parsed_dict["full_text"])
-    non_empty_pages = sum(
-        1
-        for page in parsed_dict["pages"]
-        if page.get("char_count", 0) > 0
     )
 
     return {
@@ -467,10 +439,10 @@ async def parse_single_pdf_service(
         "message": "PDF 解析成功。",
         "local_pdf_path": local_pdf_path,
         "local_text_path": relative_text_path,
-        "page_count": parsed_dict["page_count"],
-        "non_empty_pages": non_empty_pages,
-        "section_count": len(section_dicts),
-        "total_chars": total_chars,
+        "page_count": output_data["pdf"]["page_count"],
+        "non_empty_pages": sum(page.get("char_count", 0) > 0 for page in output_data["pages"]),
+        "section_count": len(output_data["sections"]),
+        "total_chars": len(output_data["full_text"]),
     }
 
 
@@ -595,29 +567,6 @@ async def count_existing_chunks(
     return int(row._mapping["count"]) if row else 0
 
 
-async def delete_existing_chunks(
-    paper_id: int,
-) -> int:
-    """
-    删除某篇论文已有 chunks。
-    """
-    async with async_session_factory() as session:
-        count_result = await session.execute(
-            sa_text("SELECT COUNT(*) AS count FROM chunks WHERE paper_id = :paper_id;"),
-            {"paper_id": paper_id},
-        )
-        row = count_result.fetchone()
-        old_count = int(row._mapping["count"]) if row else 0
-
-        await session.execute(
-            sa_text("DELETE FROM chunks WHERE paper_id = :paper_id;"),
-            {"paper_id": paper_id},
-        )
-        await session.commit()
-
-    return old_count
-
-
 def summarize_chunks_by_section(
     chunks: list[Any],
 ) -> dict[str, int]:
@@ -664,11 +613,6 @@ async def build_chunks_for_single_paper_service(
             "existing_chunk_count": existing_chunk_count,
         }
 
-    if existing_chunk_count > 0 and overwrite:
-        deleted_count = await delete_existing_chunks(paper_id)
-    else:
-        deleted_count = 0
-
     text_path = resolve_project_path(local_text_path)
 
     if not text_path.exists():
@@ -689,15 +633,11 @@ async def build_chunks_for_single_paper_service(
             "success": False,
             "status": "no_chunks",
             "message": "没有切出有效 chunks。",
-            "deleted_count": deleted_count,
+            "deleted_count": 0,
         }
 
-    chunk_repo = ChunkRepository()
-
-    inserted_chunk_ids: list[int] = []
-
-    for chunk in chunks:
-        chunk_id = await chunk_repo.add_chunk(
+    rows = [
+        Chunk(
             paper_id=paper_id,
             chunk_index=chunk.chunk_index,
             text=chunk.text,
@@ -705,15 +645,19 @@ async def build_chunks_for_single_paper_service(
             page_start=chunk.page_start,
             page_end=chunk.page_end,
             token_count=chunk.token_count,
-        )
-
-        inserted_chunk_ids.append(chunk_id)
-
-    paper_repo = PaperRepository()
-    await paper_repo.update_file_paths(
-        paper_id=paper_id,
-        status="chunked",
-    )
+            embedding_status="pending",
+        ) for chunk in chunks
+    ]
+    deleted_count = 0
+    async with async_session_factory() as session:
+        if overwrite:
+            result = await session.execute(delete(Chunk).where(Chunk.paper_id == paper_id))
+            deleted_count = result.rowcount
+        session.add_all(rows)
+        await session.flush()
+        inserted_chunk_ids = [row.id for row in rows]
+        await session.execute(update(Paper).where(Paper.id == paper_id).values(status="chunked"))
+        await session.commit()
 
     return {
         "paper_id": paper_id,
@@ -832,6 +776,7 @@ async def reset_embedding_status_for_rebuild() -> None:
 
 async def list_chunks_for_embedding(
     limit: int,
+    paper_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """
     查询待 embedding 的 chunks。
@@ -861,10 +806,11 @@ async def list_chunks_for_embedding(
                 INNER JOIN papers
                     ON chunks.paper_id = papers.id
                 WHERE chunks.embedding_status = 'pending'
+                  AND (:paper_id IS NULL OR chunks.paper_id = :paper_id)
                 ORDER BY chunks.paper_id ASC, chunks.chunk_index ASC
                 LIMIT :limit;
-            """),
-            {"limit": limit},
+            """).bindparams(bindparam("paper_id", type_=Paper.id.type)),
+            {"limit": limit, "paper_id": paper_id},
         )
         rows = result.fetchall()
 
@@ -905,13 +851,13 @@ async def update_chunks_as_embedded(
     if len(chunk_ids) != len(faiss_vector_ids):
         raise ValueError("chunk_ids 和 faiss_vector_ids 数量不一致。")
 
-    chunk_repo = ChunkRepository()
-
-    for chunk_id, vector_id in zip(chunk_ids, faiss_vector_ids):
-        await chunk_repo.mark_embedded(
-            chunk_id=chunk_id,
-            faiss_vector_id=vector_id,
+    async with async_session_factory() as session:
+        await session.execute(
+            update(Chunk),
+            [{"id": chunk_id, "faiss_vector_id": vector_id, "embedding_status": "embedded"}
+             for chunk_id, vector_id in zip(chunk_ids, faiss_vector_ids)],
         )
+        await session.commit()
 
 
 async def update_papers_as_indexed_for_chunks(
@@ -971,88 +917,196 @@ async def update_papers_as_indexed_for_chunks(
         await session.commit()
 
 
+_INDEX_BUILD_LOCK = asyncio.Lock()
+_PDF_PARSE_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=2)
+def _index_embedder(model_name: str, device: str | None) -> TextEmbedder:
+    return TextEmbedder(model_name=model_name, device=device, normalize_embeddings=True)
+
+
+def _stored_vector_ids(store: FaissVectorStore) -> dict[int, int]:
+    return {int(item["chunk_id"]): position for position, item in enumerate(store.metadata)}
+
+
+async def _reconcile_index_chunks(ids: dict[int, int], paper_id: int | None = None) -> None:
+    """Reset DB claims for chunks whose corresponding vector is gone or misaligned."""
+    async with async_session_factory() as session:
+        statement = select(Chunk.id, Chunk.faiss_vector_id).where(Chunk.embedding_status == "embedded")
+        if paper_id is not None:
+            statement = statement.where(Chunk.paper_id == paper_id)
+        missing = [{"id": row.id, "embedding_status": "pending", "faiss_vector_id": None}
+                   for row in await session.execute(statement)
+                   if row.id not in ids or row.faiss_vector_id != ids[row.id]]
+        if missing:
+            await session.execute(update(Chunk), missing)
+        chunks = select(Chunk.id).where(Chunk.paper_id == Paper.id).correlate(Paper)
+        invalid = update(Paper).where(
+            Paper.status == "indexed",
+            ~chunks.exists() | chunks.where(Chunk.embedding_status != "embedded").exists(),
+        )
+        if paper_id is not None:
+            invalid = invalid.where(Paper.id == paper_id)
+        await session.execute(invalid.values(
+            status="chunked", pipeline_step="failed", pipeline_error="向量索引缺失或不一致，请重试重建。",
+        ))
+        await session.commit()
+
+
+async def reconcile_missing_index_files() -> None:
+    """Restored databases can retain indexed rows after the vector files are lost."""
+    if not (INDEX_DIR / "faiss.index").is_file() or not (INDEX_DIR / "chunk_metadata.json").is_file():
+        async with _INDEX_BUILD_LOCK:
+            if not (INDEX_DIR / "faiss.index").is_file() or not (INDEX_DIR / "chunk_metadata.json").is_file():
+                await _reconcile_index_chunks({})
+
+
+async def publish_replacement_pdf(
+    paper: dict[str, Any], pdf_path: Path, set_step: Callable[[str, str], Awaitable[None]],
+) -> None:
+    """Publish PDF and text with their own chunks only after the new vectors are saved."""
+    paper_id = int(paper["id"])
+    text_path = TEXTS_DIR / f"{pdf_path.stem}.json"
+    published = False
+    commit_started = False
+    try:
+        await set_step("parsing_pdf", "解析替换 PDF")
+        snapshot = await asyncio.to_thread(_parse_pdf_snapshot, paper, pdf_path, PdfParser())
+        await set_step("building_chunks", "切分替换文献正文")
+        chunks = SectionBasedChunker().chunk_parsed_document(snapshot)
+        if not chunks:
+            raise ValueError("没有切出有效正文片段。")
+        await asyncio.to_thread(save_json, snapshot, text_path)
+        await set_step("building_index", "索引替换文献正文")
+
+        async with _INDEX_BUILD_LOCK:
+            embedder = await asyncio.to_thread(_index_embedder, DEFAULT_EMBEDDING_MODEL, os.getenv("EMBEDDING_DEVICE") or None)
+            embeddings = await asyncio.to_thread(embedder.encode_texts, [chunk.text for chunk in chunks], 4, False)
+            store = FaissVectorStore(dimension=embedder.dimension)
+            store.load_or_create()
+            if not store.ntotal:
+                await _reconcile_index_chunks({})
+            async with async_session_factory.begin() as session:
+                current = await session.get(Paper, paper_id, with_for_update=True)
+                if current is None:
+                    raise ValueError("文献记录不存在。")
+                if current.local_pdf_path != paper.get("local_pdf_path") or current.local_text_path != paper.get("local_text_path"):
+                    raise ValueError("文献的当前版本已变更，请重新开始替换。")
+                await session.execute(delete(Chunk).where(Chunk.paper_id == paper_id))
+                rows = [Chunk(paper_id=paper_id, chunk_index=chunk.chunk_index, text=chunk.text,
+                              section_title=chunk.section_title, page_start=chunk.page_start,
+                              page_end=chunk.page_end, token_count=chunk.token_count) for chunk in chunks]
+                session.add_all(rows)
+                await session.flush()
+                new_title = snapshot["paper"]["title"]
+                metadata = [build_metadata_for_chunk({
+                    "chunk_id": row.id, "paper_id": paper_id, "chunk_index": row.chunk_index,
+                    "section_title": row.section_title, "page_start": row.page_start, "page_end": row.page_end,
+                    "token_count": row.token_count, "paper_title": new_title, "doi": current.doi,
+                    "year": current.year, "journal": current.journal, "url": current.url,
+                    "pmid": current.pmid, "pmcid": current.pmcid,
+                }) for row in rows]
+                # Old vectors still resolve to the old committed rows until this transaction commits.
+                new_ids = store.add_embeddings(embeddings.embeddings, metadata)
+                store.save()
+                for row, vector_id in zip(rows, new_ids):
+                    row.embedding_status = "embedded"
+                    row.faiss_vector_id = vector_id
+                current.local_pdf_path = get_relative_path(pdf_path)
+                current.local_text_path = get_relative_path(text_path)
+                current.title = new_title
+                current.status = "indexed"
+                current.pipeline_step = "done"
+                current.pipeline_error = None
+                commit_started = True
+            published = True
+    finally:
+        if not published and not commit_started:
+            for path in (pdf_path, text_path):
+                path.unlink(missing_ok=True)
+    for field in ("local_pdf_path", "local_text_path"):
+        old = existing_file(paper.get(field))
+        if old and old not in (pdf_path, text_path) and old.resolve().is_relative_to(TEXTS_DIR.parent.resolve()):
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                # The published transaction is complete; a reader may still hold the old file.
+                pass
+
+
 async def build_faiss_index_service(
     limit: int = 100,
     batch_size: int = 4,
     model_name: str = DEFAULT_EMBEDDING_MODEL,
     device: str | None = None,
     rebuild: bool = False,
+    paper_id: int | None = None,
 ) -> dict[str, Any]:
     """
-    将 pending chunks 向量化并写入 FAISS。
+    将 pending chunks 向量化并写入 FAISS。单篇任务只处理自己的块，直到全部完成。
     """
-    await init_db()
+    if limit < 1 or (rebuild and paper_id is not None):
+        raise ValueError("无效的索引批次参数。")
+    device = device or os.getenv("EMBEDDING_DEVICE") or None
 
-    embedder = TextEmbedder(
-        model_name=model_name,
-        device=device,
-        normalize_embeddings=True,
-    )
+    async with _INDEX_BUILD_LOCK:
+        embedder = await asyncio.to_thread(_index_embedder, model_name, device)
+        vector_store = FaissVectorStore(dimension=embedder.dimension)
+        if rebuild:
+            vector_store.reset()
+            await reset_embedding_status_for_rebuild()
+        else:
+            vector_store.load_or_create()
 
-    vector_store = FaissVectorStore(
-        dimension=embedder.dimension,
-    )
+        processed_ids: list[int] = []
+        vector_ids: list[int] = []
+        # 如果上次索引已落盘但数据库提交失败，重试时复用同一个向量。
+        existing_ids = _stored_vector_ids(vector_store)
+        if not rebuild:
+            await _reconcile_index_chunks(existing_ids, paper_id if existing_ids else None)
+        while chunks := await list_chunks_for_embedding(limit, paper_id):
+            new_chunks = [chunk for chunk in chunks if chunk["chunk_id"] not in existing_ids]
+            if new_chunks:
+                embeddings = await asyncio.to_thread(
+                    embedder.encode_texts,
+                    [chunk["text"] for chunk in new_chunks],
+                    batch_size=batch_size, show_progress_bar=False,
+                )
+                added_ids = vector_store.add_embeddings(
+                    embeddings.embeddings, [build_metadata_for_chunk(chunk) for chunk in new_chunks],
+                )
+                vector_store.save()
+                existing_ids.update(zip((chunk["chunk_id"] for chunk in new_chunks), added_ids))
 
-    if rebuild:
-        vector_store.reset()
-        await reset_embedding_status_for_rebuild()
-    else:
-        vector_store.load_or_create()
+            chunk_ids = [chunk["chunk_id"] for chunk in chunks]
+            faiss_ids = [existing_ids[chunk_id] for chunk_id in chunk_ids]
+            await update_chunks_as_embedded(chunk_ids, faiss_ids)
+            await update_papers_as_indexed_for_chunks(chunk_ids)
+            processed_ids.extend(chunk_ids)
+            vector_ids.extend(faiss_ids)
+            if paper_id is None or len(chunks) < limit:
+                break
 
-    chunks = await list_chunks_for_embedding(
-        limit=limit,
-    )
+        if paper_id is not None:
+            chunks = await PaperRepository().get_embedding_chunk_ids(paper_id)
+            if not chunks or not all(chunk_id in existing_ids for chunk_id in chunks):
+                raise RuntimeError("正文对应的向量索引未完整写入。")
+            await update_papers_as_indexed_for_chunks(chunks)
 
-    if not chunks:
-        return {
-            "processed_chunk_count": 0,
-            "message": "没有 pending chunks 需要向量化。",
+        result = {
+            "processed_chunk_count": len(processed_ids),
             "faiss_ntotal": vector_store.ntotal,
+            "index_path": str(vector_store.index_path),
+            "metadata_path": str(vector_store.metadata_path),
+            "embedding_dimension": embedder.dimension,
+            "model_name": model_name,
+            "device": device,
+            "rebuild": rebuild,
         }
-
-    texts = [chunk["text"] for chunk in chunks]
-    metadata_list = [
-        build_metadata_for_chunk(chunk)
-        for chunk in chunks
-    ]
-    chunk_ids = [
-        int(chunk["chunk_id"])
-        for chunk in chunks
-    ]
-
-    embedding_result = embedder.encode_texts(
-        texts=texts,
-        batch_size=batch_size,
-        show_progress_bar=False,
-    )
-
-    faiss_vector_ids = vector_store.add_embeddings(
-        embeddings=embedding_result.embeddings,
-        metadata_list=metadata_list,
-    )
-
-    vector_store.save()
-
-    await update_chunks_as_embedded(
-        chunk_ids=chunk_ids,
-        faiss_vector_ids=faiss_vector_ids,
-    )
-
-    await update_papers_as_indexed_for_chunks(
-        chunk_ids=chunk_ids,
-    )
-
-    return {
-        "processed_chunk_count": len(chunks),
-        "first_chunk_id": chunk_ids[0],
-        "last_chunk_id": chunk_ids[-1],
-        "first_faiss_vector_id": faiss_vector_ids[0],
-        "last_faiss_vector_id": faiss_vector_ids[-1],
-        "faiss_ntotal": vector_store.ntotal,
-        "index_path": str(vector_store.index_path),
-        "metadata_path": str(vector_store.metadata_path),
-        "embedding_dimension": embedder.dimension,
-        "model_name": model_name,
-        "device": device,
-        "rebuild": rebuild,
-    }
+        if processed_ids:
+            result.update(first_chunk_id=processed_ids[0], last_chunk_id=processed_ids[-1],
+                          first_faiss_vector_id=vector_ids[0], last_faiss_vector_id=vector_ids[-1])
+        else:
+            result["message"] = "没有 pending chunks 需要向量化。"
+        return result

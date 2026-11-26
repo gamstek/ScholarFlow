@@ -82,6 +82,9 @@ def search_papers(
                 "title": r.get("title", ""),
                 "authors": r.get("authors"),
                 "doi": r.get("doi"),
+                "pmid": r.get("pmid"),
+                "pmcid": r.get("pmcid"),
+                "pdf_url": r.get("pdf_url"),
                 "year": r.get("year"),
                 "journal": r.get("journal"),
                 "domain_score": r.get("domain_score"),
@@ -102,21 +105,29 @@ def search_papers(
 # ============================================================
 
 @tool
-def list_library() -> str:
+def list_library(offset: int = 0, limit: int = 20) -> str:
     """
     查看本地已入库的文献列表。直接查询本地数据库，不调用外部 API。
+
+    参数：
+        offset: 从第几条开始（从 0 起），翻页使用上一页返回的 next_offset。
+        limit: 每页条数（1 至 50）。
 
     返回：
         JSON 字符串，包含已入库文献的 ID、标题、状态、年份等。
     """
-    import asyncio
     from app.storage.repositories import PaperRepository
+
+    offset, limit = max(0, offset), min(50, max(1, limit))
 
     async def _get():
         repo = PaperRepository()
-        papers = await repo.list_papers(limit=50, offset=0)
+        total = await repo.count_papers()
+        papers = await repo.list_papers(limit=limit, offset=offset)
         return {
-            "total": len(papers),
+            "total": total,
+            "offset": offset,
+            "next_offset": offset + len(papers) if papers and offset + len(papers) < total else None,
             "papers": [
                 {
                     "id": p.get("id"),
@@ -317,6 +328,9 @@ def import_paper(
     year: int | None = None,
     journal: str | None = None,
     source: str = "agent_import",
+    pmid: str | None = None,
+    pmcid: str | None = None,
+    pdf_url: str | None = None,
 ) -> str:
     """
     将一篇论文导入本地文献库。用户说"入库"、"保存"、"加入文库"时使用。
@@ -328,6 +342,9 @@ def import_paper(
         year: 发表年份。可选。
         journal: 期刊/会议名称。可选。
         source: 来源标记，默认 "agent_import"。
+        pmid: 检索结果中真实的 PMID。可选。
+        pmcid: 检索结果中真实的 PMCID。可选。
+        pdf_url: 检索结果中原样提供的开放全文地址。没有则留空。
 
     返回：
         JSON 字符串，包含入库结果（paper_id、状态）。
@@ -340,6 +357,9 @@ def import_paper(
         title=title,
         authors=author_list,
         doi=doi,
+        pmid=pmid,
+        pmcid=pmcid,
+        pdf_url=pdf_url,
         year=year,
         journal=journal,
         source=source,
@@ -349,7 +369,7 @@ def import_paper(
         "paper_id": result.get("paper_id"),
         "title": result.get("title"),
         "status": result.get("status"),
-        "message": result.get("message", "入库成功"),
+        "message": "文献已入库，全文将在后台处理。" if result["status"] != "indexed" else "文献已索引。",
     }, ensure_ascii=False, indent=2)
 
 

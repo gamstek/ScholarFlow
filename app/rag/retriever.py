@@ -25,6 +25,7 @@ retriever.py
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -130,7 +131,7 @@ class LocalChunkRetriever:
         """
         # 若未显式指定设备，从环境变量读取（默认 cuda，通过 EMBEDDING_DEVICE=cpu 可切回 CPU）
         if device is None:
-            device = os.getenv("EMBEDDING_DEVICE", "cuda")
+            device = os.getenv("EMBEDDING_DEVICE") or None
 
         self.embedder = TextEmbedder(
             model_name=model_name,
@@ -143,6 +144,7 @@ class LocalChunkRetriever:
         )
 
         self.vector_store.load_or_create()
+        self._search_lock = threading.Lock()
 
     async def retrieve(
         self,
@@ -188,24 +190,42 @@ class LocalChunkRetriever:
         raw_top_k = max(top_k * 3, top_k)
 
         query_embedding = self.embedder.encode_query(query)
-
-        search_results = self.vector_store.search(
-            query_embedding=query_embedding,
-            top_k=raw_top_k,
-        )
-
         evidences: list[RetrievedEvidence] = []
+        checked_vectors: set[tuple[int, int]] = set()
+        used_chunks: set[int] = set()
 
+        while len(evidences) < top_k:
+            with self._search_lock:
+                self.vector_store.refresh_if_changed()
+                total_vectors = self.vector_store.ntotal
+                candidates = self.vector_store.search(query_embedding=query_embedding, top_k=raw_top_k)
+            search_results = []
+            for candidate in candidates:
+                chunk_id = int(candidate.metadata["chunk_id"])
+                position = (chunk_id, candidate.faiss_vector_id)
+                if position not in checked_vectors and (min_score is None or candidate.score >= min_score):
+                    checked_vectors.add(position)
+                    search_results.append(candidate)
+            records = await get_chunks_with_papers([int(result.metadata["chunk_id"]) for result in search_results])
+            self._collect_evidence(search_results, records, evidences, used_chunks, top_k,
+                                   section_filter, year_from, year_to)
+            # Deleted or superseded chunks can fill the first page; widen until we have
+            # enough current evidence or have exhausted results above the score threshold.
+            if raw_top_k >= total_vectors or not candidates or (min_score is not None and candidates[-1].score < min_score):
+                break
+            raw_top_k = min(raw_top_k * 2, total_vectors)
+
+        return evidences
+
+    @staticmethod
+    def _collect_evidence(search_results, records, evidences, used_chunks, top_k,
+                          section_filter, year_from, year_to) -> None:
         for result in search_results:
             metadata = result.metadata
             chunk_id = int(metadata["chunk_id"])
-
-            chunk_record = await get_chunk_with_paper(chunk_id)
-
-            if chunk_record is None:
-                continue
-
-            if min_score is not None and result.score < min_score:
+            chunk_record = records.get(chunk_id)
+            if (chunk_record is None or chunk_id in used_chunks
+                    or chunk_record["faiss_vector_id"] != result.faiss_vector_id):
                 continue
 
             if not pass_section_filter(
@@ -241,19 +261,21 @@ class LocalChunkRetriever:
             )
 
             evidences.append(evidence)
+            used_chunks.add(chunk_id)
 
             if len(evidences) >= top_k:
                 break
 
-        return evidences
-
-
 async def get_chunk_with_paper(
     chunk_id: int,
 ) -> dict[str, Any] | None:
-    """
-    根据 chunk_id 从数据库读取 chunk 原文和所属文献信息。
-    """
+    return (await get_chunks_with_papers([chunk_id])).get(chunk_id)
+
+
+async def get_chunks_with_papers(chunk_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Read current, published chunks for a batch of vector candidates."""
+    if not chunk_ids:
+        return {}
     async with async_session_factory() as session:
         result = await session.execute(
             sa_text("""
@@ -266,6 +288,7 @@ async def get_chunk_with_paper(
                     chunks.page_end AS page_end,
                     chunks.text AS text,
                     chunks.token_count AS token_count,
+                    chunks.faiss_vector_id AS faiss_vector_id,
 
                     papers.title AS paper_title,
                     papers.year AS year,
@@ -278,14 +301,13 @@ async def get_chunk_with_paper(
                 FROM chunks
                 INNER JOIN papers
                     ON chunks.paper_id = papers.id
-                WHERE chunks.id = :chunk_id;
+                WHERE chunks.id = ANY(:chunk_ids)
+                  AND chunks.embedding_status = 'embedded'
+                  AND papers.status = 'indexed';
             """),
-            {"chunk_id": chunk_id},
+            {"chunk_ids": list(dict.fromkeys(chunk_ids))},
         )
-
-        row = result.fetchone()
-
-    return dict(row._mapping) if row else None
+        return {row["chunk_id"]: dict(row) for row in result.mappings()}
 
 
 def pass_section_filter(

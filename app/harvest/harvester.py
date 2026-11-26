@@ -43,9 +43,12 @@ from app.harvest.literature.semantic_scholar_client import SemanticScholarClient
 from app.harvest.literature.pubmed_client import PubmedClient
 from app.harvest.literature.openalex_client import OpenAlexClient
 from app.storage.database import async_session_factory, init_db
-from app.storage.repositories import CrawlTaskRepository, PaperRepository
+from app.storage.repositories import (
+    CrawlTaskRepository, PaperRepository, matching_paper_identifiers,
+    paper_identifier_filters, paper_identifiers,
+)
 
-from sqlalchemy import select, func as sa_func
+from sqlalchemy import or_, select
 from app.storage.models import Paper
 
 
@@ -344,28 +347,10 @@ class LiteratureHarvester:
         results: list[SearchHit] = []
 
         for paper, fresult in scored_papers:
-            doi_key = self._normalize_doi(paper.doi) if paper.doi else None
-            title_key = _normalize_title(paper.title)
-
-            paper_id = None
-            in_library = False
-            library_status = None
-
-            if doi_key and doi_key in in_library_map["doi"]:
-                info = in_library_map["doi"][doi_key]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
-            elif paper.pmid and paper.pmid in in_library_map["pmid"]:
-                info = in_library_map["pmid"][paper.pmid]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
-            elif title_key and title_key in in_library_map["title"]:
-                info = in_library_map["title"][title_key]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
+            info = in_library_map.get(id(paper), {})
+            paper_id = info.get("id")
+            in_library = paper_id is not None
+            library_status = info.get("status")
 
             results.append(SearchHit(
                 title=paper.title,
@@ -527,28 +512,10 @@ class LiteratureHarvester:
         # 6. 构造结果
         results: list[SearchHit] = []
         for paper, fresult in scored_papers:
-            doi_key = self._normalize_doi(paper.doi) if paper.doi else None
-            title_key = _normalize_title(paper.title)
-
-            paper_id = None
-            in_library = False
-            library_status = None
-
-            if doi_key and doi_key in in_library_map["doi"]:
-                info = in_library_map["doi"][doi_key]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
-            elif paper.pmid and paper.pmid in in_library_map["pmid"]:
-                info = in_library_map["pmid"][paper.pmid]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
-            elif title_key and title_key in in_library_map["title"]:
-                info = in_library_map["title"][title_key]
-                paper_id = info["id"]
-                library_status = info.get("status")
-                in_library = True
+            info = in_library_map.get(id(paper), {})
+            paper_id = info.get("id")
+            in_library = paper_id is not None
+            library_status = info.get("status")
 
             results.append(SearchHit(
                 title=paper.title,
@@ -620,86 +587,31 @@ class LiteratureHarvester:
         }
         yield f"data: {_json.dumps(result_dict, ensure_ascii=False)}\n\n"
 
-    @staticmethod
-    def _normalize_doi(doi: Optional[str]) -> Optional[str]:
-        """标准化 DOI。"""
-        if not doi:
-            return None
-        value = doi.strip().lower()
-        value = value.replace("https://doi.org/", "")
-        value = value.replace("http://doi.org/", "")
-        value = value.replace("doi:", "")
-        return value or None
-
     async def _batch_check_in_library(
         self,
         scored_papers: list[tuple[PaperMetadata, Any]],
-    ) -> dict[str, dict[str, dict[str, Any]]]:
-        """
-        批量检查文献是否已在库中。
-
-        返回三个映射：doi_map, pmid_map, title_map。
-        每个映射的值是 {id, status} 字典。
-        """
-        doi_set: set[str] = set()
-        pmid_set: set[str] = set()
-        title_set: set[str] = set()
-
-        for paper, _ in scored_papers:
-            ndoi = self._normalize_doi(paper.doi)
-            if ndoi:
-                doi_set.add(ndoi)
-            if paper.pmid:
-                pmid_set.add(paper.pmid.strip())
-            ntitle = _normalize_title(paper.title)
-            if ntitle:
-                title_set.add(ntitle)
-
-        doi_map: dict[str, dict[str, Any]] = {}
-        pmid_map: dict[str, dict[str, Any]] = {}
-        title_map: dict[str, dict[str, Any]] = {}
-
-        if not (doi_set or pmid_set or title_set):
-            return {"doi": doi_map, "pmid": pmid_map, "title": title_map}
-
+    ) -> dict[int, dict[str, Any]]:
+        """与入库使用相同的身份校验，避免同名结果跳到其他文献。"""
+        queries = {id(p): paper_identifiers(p.doi, p.pmid, p.pmcid) for p, _ in scored_papers}
+        values: dict[str, set[str]] = {}
+        for keys in queries.values():
+            for field, key in keys.items():
+                values.setdefault(field, set()).add(key)
+        if not values:
+            return {}
         async with async_session_factory() as session:
-            if doi_set:
-                result = await session.execute(
-                    select(Paper.id, Paper.doi, Paper.status).where(Paper.doi.in_(doi_set))
-                )
-                for row in result.fetchall():
-                    doi_map[row._mapping["doi"]] = {
-                        "id": row._mapping["id"],
-                        "status": row._mapping["status"],
-                    }
-
-            if pmid_set:
-                result = await session.execute(
-                    select(Paper.id, Paper.pmid, Paper.status).where(Paper.pmid.in_(pmid_set))
-                )
-                for row in result.fetchall():
-                    pmid_map[row._mapping["pmid"]] = {
-                        "id": row._mapping["id"],
-                        "status": row._mapping["status"],
-                    }
-
-            if title_set:
-                result = await session.execute(
-                    select(Paper.id, Paper.title, Paper.status).where(
-                        sa_func.lower(Paper.title).in_(
-                            {t for t in title_set}
-                        )
-                    )
-                )
-                for row in result.fetchall():
-                    ntitle = _normalize_title(row._mapping["title"])
-                    if ntitle and ntitle not in title_map:
-                        title_map[ntitle] = {
-                            "id": row._mapping["id"],
-                            "status": row._mapping["status"],
-                        }
-
-        return {"doi": doi_map, "pmid": pmid_map, "title": title_map}
+            result = await session.execute(
+                select(Paper.id, Paper.status, Paper.doi, Paper.pmid, Paper.pmcid)
+                .where(or_(*paper_identifier_filters(values)))
+            )
+            candidates = [(row.id, row.status, paper_identifiers(row.doi, row.pmid, row.pmcid)) for row in result]
+        matches = {}
+        for hit_id, keys in queries.items():
+            overlapping = [(pid, status, stored) for pid, status, stored in candidates if keys.items() & stored.items()]
+            if len(overlapping) == 1 and matching_paper_identifiers(keys, overlapping[0][2]):
+                pid, status, _ = overlapping[0]
+                matches[hit_id] = {"id": pid, "status": status}
+        return matches
 
     # ================================================================
     # 内部实现
@@ -770,42 +682,30 @@ class LiteratureHarvester:
         """
         跨源去重。
 
-        去重优先级：
-            1. DOI（最可靠）
-            2. PMID
-            3. 标题归一化（小写 + 去除标点和空格）
-
-        当同一文献被多个数据源返回时，保留第一个出现的
-        （通常来自先搜索的数据源）。
+        只有至少一个可靠标识相同且其余标识无冲突时，才补齐期刊和全文信息。
         """
-        seen_doi: set[str] = set()
-        seen_pmid: set[str] = set()
-        seen_title: set[str] = set()
+        seen: dict[tuple[str, str], set[int]] = {}
+        identifiers: list[dict[str, str]] = []
         unique: list[PaperMetadata] = []
 
         for paper in papers:
-            # DOI 去重
-            if paper.doi:
-                doi_key = paper.doi.strip().lower()
-                if doi_key in seen_doi:
-                    continue
-                seen_doi.add(doi_key)
-
-            # PMID 去重
-            if paper.pmid:
-                pmid_key = paper.pmid.strip()
-                if pmid_key in seen_pmid:
-                    continue
-                seen_pmid.add(pmid_key)
-
-            # 标题归一化去重
-            title_key = _normalize_title(paper.title)
-            if title_key and title_key in seen_title:
-                continue
-            if title_key:
-                seen_title.add(title_key)
-
-            unique.append(paper)
+            keys = paper_identifiers(paper.doi, paper.pmid, paper.pmcid)
+            overlapping = {index for key in keys.items() for index in seen.get(key, ())}
+            matches = [i for i in overlapping if matching_paper_identifiers(keys, identifiers[i])]
+            if len(matches) == 1:
+                index = matches[0]
+                duplicate = unique[index]
+                for field in ("doi", "pmid", "pmcid", "journal", "pdf_url"):
+                    if not getattr(duplicate, field):
+                        setattr(duplicate, field, getattr(paper, field))
+                duplicate.is_open_access = max(duplicate.is_open_access, paper.is_open_access)
+                identifiers[index].update(keys)
+            else:
+                index = len(unique)
+                unique.append(paper)
+                identifiers.append(keys)
+            for key in keys.items():
+                seen.setdefault(key, set()).add(index)
 
         return unique
 

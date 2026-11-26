@@ -322,8 +322,8 @@ class EuropePmcClient:
         year = parse_year(item.get("pubYear"))
 
         journal = clean_text(
-            item.get("journalTitle")
-            or item.get("bookOrReportDetails")
+            ((item.get("journalInfo") or {}).get("journal") or {}).get("title")
+            or item.get("journalTitle")
         )
 
         doi = clean_text(item.get("doi"))
@@ -525,15 +525,6 @@ def extract_pdf_url(item: dict[str, Any]) -> Optional[str]:
         url = clean_text(url_item.get("url"))
 
         if url and "pdf" in document_style:
-            return url
-
-    # 如果没有明确 PDF，则返回第一个可用链接
-    for url_item in urls:
-        if not isinstance(url_item, dict):
-            continue
-
-        url = clean_text(url_item.get("url"))
-        if url:
             return url
 
     return None

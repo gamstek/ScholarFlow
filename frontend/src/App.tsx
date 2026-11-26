@@ -18,6 +18,7 @@ function App() {
 
   // 阅读模式：点击文献标题时进入
   const [readingPaperId, setReadingPaperId] = useState<number | null>(null);
+  const [libraryPage, setLibraryPage] = useState(1);
 
   // 健康检查：失败时重试 3 次（递增间隔），应对服务尚未就绪的竞态
   useEffect(() => {
@@ -88,7 +89,7 @@ function App() {
               {readingPaperId ? (
                 <PaperDetailPage paperId={readingPaperId} onBack={handleBackToLibrary} />
               ) : (
-                <LibraryPage onSelectPaper={handleSelectPaper} />
+                <LibraryPage onSelectPaper={handleSelectPaper} page={libraryPage} onPageChange={setLibraryPage} />
               )}
             </div>
             <div style={{ display: tab === 'review' ? 'block' : 'none' }}>

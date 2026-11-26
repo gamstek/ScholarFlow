@@ -38,6 +38,15 @@ body {
   animation: fadeIn 0.3s ease-out;
 }
 
+.paper-preview-dialog:modal {
+  overscroll-behavior: contain;
+}
+.paper-preview-dialog::backdrop {
+  background: rgb(0 0 0 / 0.4);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 /* ===== Prose：Markdown 渲染 ===== */
 .prose-academic {
   color: #374151;

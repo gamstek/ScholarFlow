@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 from dotenv import load_dotenv
 
 # 加载 .env 环境变量（必须在其他 import 之前，确保 DATABASE_URL 等已设置）
@@ -36,18 +37,23 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
+from app.api.library_mutations import LibraryMutationMiddleware
 from app.api.pipeline_routes import router as pipeline_router
 from app.rag.embedder import DEFAULT_EMBEDDING_MODEL
 from app.rag.rag_engine import LocalRagEngine
 from app.rag.retriever import LocalChunkRetriever, evidences_to_dicts
 from app.services.review_service import generate_review
+from app.services.paper_jobs import active_pipelines as _active_pipelines
 from app.services.pipeline_service import (
     crawl_literature_service,
     search_papers_service,
     import_single_paper_service,
+    reconcile_missing_index_files,
 )
 from app.storage.database import async_session_factory, init_db, PROJECT_ROOT
+from app.storage.file_store import build_pdf_download_name, existing_file, resolve_project_path
 from app.storage.repositories import ChunkRepository, PaperRepository
 
 from sqlalchemy import text as sa_text
@@ -91,6 +97,7 @@ async def lifespan(app: FastAPI) -> None:
     服务器在 ~1s 内就绪，模型在后台 5-7s 热好。
     """
     await init_db()
+    await reconcile_missing_index_files()
 
     # 配置一致性校验
     _validate_config()
@@ -122,6 +129,7 @@ app = FastAPI(
 )
 
 app.include_router(pipeline_router)
+app.add_middleware(LibraryMutationMiddleware)
 
 # 前端构建产物目录（React SPA）
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -590,6 +598,9 @@ async def stats() -> dict[str, Any]:
     """
     查看当前本地知识库统计信息。
     """
+    processing_count = len(_active_pipelines)
+    if not processing_count:
+        await reconcile_missing_index_files()
     async with async_session_factory() as session:
         result = await session.execute(
             sa_text("""
@@ -613,6 +624,7 @@ async def stats() -> dict[str, Any]:
 
     return {
         "papers_total": await row_count("papers"),
+        "processing_count": processing_count,
         "chunks_total": await row_count("chunks"),
         "compounds_total": await row_count("compounds"),
         "spectra_total": await row_count("spectra"),
@@ -645,8 +657,8 @@ async def list_papers(
     return {
         "limit": limit,
         "offset": offset,
-        "total": len(papers),
-        "papers": papers,
+        "total": await paper_repo.count_papers(status=status, min_domain_score=min_domain_score),
+        "papers": [_paper_view(paper) for paper in papers],
     }
 
 
@@ -666,7 +678,7 @@ async def get_paper(
             detail=f"paper_id={paper_id} 不存在。",
         )
 
-    return paper
+    return _paper_view(paper)
 
 
 @app.get("/papers/{paper_id}/chunks")
@@ -709,7 +721,7 @@ async def get_paper_text(paper_id: int) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"paper_id={paper_id} 不存在。")
 
     chunk_repo = ChunkRepository()
-    chunks = await chunk_repo.list_chunks_by_paper(paper_id)
+    chunks = await chunk_repo.list_chunks_by_paper(paper_id) if paper.get("local_text_path") else []
 
     # 按 chunk_index 排序后拼接
     sorted_chunks = sorted(chunks, key=lambda c: c.get("chunk_index", 0))
@@ -727,7 +739,7 @@ async def get_paper_text(paper_id: int) -> dict[str, Any]:
 
 
 @app.get("/papers/{paper_id}/pdf")
-async def get_paper_pdf(paper_id: int):
+async def get_paper_pdf(paper_id: int, download: bool = False):
     """
     返回文献 PDF 文件（如果有本地副本）。
     """
@@ -736,18 +748,15 @@ async def get_paper_pdf(paper_id: int):
     if paper is None:
         raise HTTPException(status_code=404, detail=f"paper_id={paper_id} 不存在。")
 
-    local_path = paper.get("local_pdf_path")
-    if not local_path:
-        raise HTTPException(status_code=404, detail="该文献暂无本地 PDF。请先通过 /pipeline 下载。")
-
-    pdf_path = PROJECT_ROOT / local_path
-    if not pdf_path.exists():
-        raise HTTPException(status_code=404, detail=f"PDF 文件不存在：{pdf_path}")
+    pdf_path = existing_file(paper.get("local_pdf_path"))
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="本地找不到这篇文献的 PDF，请重试处理或上传 PDF。")
 
     return FileResponse(
         path=str(pdf_path),
         media_type="application/pdf",
-        filename=f"paper_{paper_id}.pdf",
+        filename=build_pdf_download_name(paper),
+        content_disposition_type="attachment" if download else "inline",
     )
 
 
@@ -1160,32 +1169,32 @@ class PaperImportRequest(BaseModel):
     domain_score: float = Field(0.0, description="领域相关性评分。")
 
 
-@app.post("/papers/import")
-async def import_paper(request: PaperImportRequest) -> dict[str, Any]:
-    """
-    单篇论文入库（metadata）。
+def _queue_paper_pipeline(background_tasks: BackgroundTasks, paper_id: int) -> bool:
+    if paper_id in _active_pipelines:
+        return False
+    _active_pipelines[paper_id] = "queued"
+    background_tasks.add_task(_run_pipeline_for_paper, paper_id)
+    return True
 
-    入库后可通过 POST /papers/{id}/process 触发完整流水线
-    （下载 PDF → 解析 → 切块 → 索引）。
-    """
+
+def _paper_view(paper: dict[str, Any]) -> dict[str, Any]:
+    active_step = _active_pipelines.get(paper["id"])
+    return {
+        **paper,
+        "has_pdf": existing_file(paper.get("local_pdf_path")) is not None,
+        "is_processing": active_step is not None,
+        "pipeline_step": active_step or paper.get("pipeline_step"),
+    }
+
+
+@app.post("/papers/import")
+async def import_paper(request: PaperImportRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    """保存文献元数据，并启动全文处理。"""
     try:
-        result = await import_single_paper_service(
-            title=request.title,
-            abstract=request.abstract,
-            authors=request.authors,
-            author_affiliations=request.author_affiliations,
-            year=request.year,
-            journal=request.journal,
-            doi=request.doi,
-            pmid=request.pmid,
-            pmcid=request.pmcid,
-            source=request.source,
-            url=request.url,
-            pdf_url=request.pdf_url,
-            license=request.license,
-            is_open_access=request.is_open_access,
-            domain_score=request.domain_score,
-        )
+        result = await import_single_paper_service(**request.model_dump())
+        if result["status"] != "indexed":
+            _queue_paper_pipeline(background_tasks, result["paper_id"])
+            result["message"] = "文献已入库，正在处理全文。"
         return result
     except Exception as exc:
         raise HTTPException(
@@ -1200,9 +1209,9 @@ class BatchImportRequest(BaseModel):
 
 
 @app.post("/papers/import-batch")
-async def import_papers_batch(request: BatchImportRequest) -> dict[str, Any]:
+async def import_papers_batch(request: BatchImportRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
     """
-    批量论文入库（metadata）。
+    批量论文入库并触发全文处理。
 
     逐篇入库，部分失败不影响其他论文。
     """
@@ -1212,23 +1221,10 @@ async def import_papers_batch(request: BatchImportRequest) -> dict[str, Any]:
 
     for paper_req in request.papers:
         try:
-            result = await import_single_paper_service(
-                title=paper_req.title,
-                abstract=paper_req.abstract,
-                authors=paper_req.authors,
-                author_affiliations=paper_req.author_affiliations,
-                year=paper_req.year,
-                journal=paper_req.journal,
-                doi=paper_req.doi,
-                pmid=paper_req.pmid,
-                pmcid=paper_req.pmcid,
-                source=paper_req.source,
-                url=paper_req.url,
-                pdf_url=paper_req.pdf_url,
-                license=paper_req.license,
-                is_open_access=paper_req.is_open_access,
-                domain_score=paper_req.domain_score,
-            )
+            result = await import_single_paper_service(**paper_req.model_dump())
+            if result["status"] != "indexed":
+                _queue_paper_pipeline(background_tasks, result["paper_id"])
+                result["message"] = "文献已入库，正在处理全文。"
             results.append({"success": True, **result})
             success_count += 1
         except Exception as exc:
@@ -1278,13 +1274,13 @@ async def process_papers_batch(
             not_found += 1
             continue
 
-        background_tasks.add_task(_run_pipeline_for_paper, paper_id)
+        queued = _queue_paper_pipeline(background_tasks, paper_id)
         results.append({
             "paper_id": paper_id,
             "title": paper["title"],
             "status": paper.get("status", "metadata_only"),
             "success": True,
-            "message": "后台流水线已触发。",
+            "message": "后台流水线已触发。" if queued else "文献已在处理队列中。",
         })
         triggered += 1
 
@@ -1317,22 +1313,21 @@ async def process_paper(
         )
 
     # 注册后台任务
-    background_tasks.add_task(_run_pipeline_for_paper, paper_id)
+    queued = _queue_paper_pipeline(background_tasks, paper_id)
 
     return {
         "paper_id": paper_id,
         "title": paper["title"],
         "status": paper.get("status", "metadata_only"),
-        "message": "后台流水线已触发：下载 PDF → 解析 → 切块 → 索引。"
-                   "可通过 GET /papers/{id} 查看进度。",
+        "message": "后台流水线已触发：下载 PDF → 解析 → 切块 → 索引。" if queued else "文献已在处理队列中。",
     }
 
 
 @app.post("/papers/upload-pdf")
 async def upload_standalone_pdf(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: Optional[str] = Query(None, description="可选标题，不填则用文件名"),
-    background_tasks: BackgroundTasks = None,
 ) -> dict[str, Any]:
     """
     独立上传 PDF 入库。
@@ -1340,15 +1335,10 @@ async def upload_standalone_pdf(
     无需预先检索入库，直接上传任意 PDF 文件：
     系统创建 paper 记录 → 保存 PDF → 触发 解析 → 切块 → 索引。
     """
-    # 验证文件类型
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=400,
-            detail="请上传 PDF 格式文件。",
-        )
+    content = await _read_uploaded_pdf(file)
 
     # 用文件名作为标题（去掉 .pdf 后缀），或使用用户提供的标题
-    paper_title = title.strip() if title and title.strip() else file.filename.rsplit(".", 1)[0]
+    paper_title = title.strip() if title and title.strip() else (file.filename or "未命名.pdf").rsplit(".", 1)[0]
 
     # 创建 paper 记录
     paper_repo = PaperRepository()
@@ -1358,30 +1348,7 @@ async def upload_standalone_pdf(
         status="metadata_only",
     )
 
-    # 保存 PDF
-    pdf_dir = PROJECT_ROOT / "data" / "pdfs"
-    pdf_dir.mkdir(parents=True, exist_ok=True)
-
-    save_filename = f"paper_{paper_id}.pdf"
-    save_path = pdf_dir / save_filename
-    relative_path = f"data/pdfs/{save_filename}"
-
-    content = await file.read()
-    save_path.write_bytes(content)
-
-    # 更新文件路径和状态
-    await paper_repo.update_file_paths(
-        paper_id,
-        local_pdf_path=relative_path,
-        status="pdf_downloaded",
-    )
-    await paper_repo.update_pipeline_progress(
-        paper_id, step="pdf_uploaded", clear_error=True,
-    )
-
-    # 触发后台流水线
-    if background_tasks:
-        background_tasks.add_task(_run_pipeline_for_paper, paper_id)
+    relative_path = await _store_uploaded_pdf(paper_repo, paper_id, content, background_tasks)
 
     return {
         "paper_id": paper_id,
@@ -1396,8 +1363,8 @@ async def upload_standalone_pdf(
 @app.post("/papers/{paper_id}/upload-pdf")
 async def upload_paper_pdf(
     paper_id: int,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    background_tasks: BackgroundTasks = None,
 ) -> dict[str, Any]:
     """
     手动上传 PDF 文件并触发处理流水线。
@@ -1414,37 +1381,8 @@ async def upload_paper_pdf(
             detail=f"paper_id={paper_id} 不存在。",
         )
 
-    # 验证文件类型
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(
-            status_code=400,
-            detail="请上传 PDF 格式文件。",
-        )
-
-    # 保存到 data/pdfs/ 目录
-    pdf_dir = PROJECT_ROOT / "data" / "pdfs"
-    pdf_dir.mkdir(parents=True, exist_ok=True)
-
-    save_filename = f"paper_{paper_id}.pdf"
-    save_path = pdf_dir / save_filename
-    relative_path = f"data/pdfs/{save_filename}"
-
-    content = await file.read()
-    save_path.write_bytes(content)
-
-    # 更新数据库
-    await paper_repo.update_file_paths(
-        paper_id,
-        local_pdf_path=relative_path,
-        status="pdf_downloaded",
-    )
-    await paper_repo.update_pipeline_progress(
-        paper_id, step="pdf_uploaded", clear_error=True,
-    )
-
-    # 触发后台流水线（从解析开始，跳过下载步骤）
-    if background_tasks:
-        background_tasks.add_task(_run_pipeline_for_paper, paper_id)
+    content = await _read_uploaded_pdf(file)
+    relative_path = await _store_uploaded_pdf(paper_repo, paper_id, content, background_tasks)
 
     return {
         "paper_id": paper_id,
@@ -1456,6 +1394,44 @@ async def upload_paper_pdf(
     }
 
 
+async def _read_uploaded_pdf(file: UploadFile) -> bytes:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="请上传 PDF 格式文件。")
+    content = await file.read()
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="文件内容不是 PDF。")
+    return content
+
+
+async def _store_uploaded_pdf(
+    repo: PaperRepository, paper_id: int, content: bytes, background_tasks: BackgroundTasks,
+) -> str:
+    if paper_id in _active_pipelines:
+        raise HTTPException(status_code=409, detail="这篇文献正在处理，请稍后再上传。")
+    _active_pipelines[paper_id] = "queued"
+    save_path = None
+    try:
+        paper = await repo.get_paper(paper_id)
+        if paper is None:
+            raise HTTPException(status_code=404, detail="文献记录不存在。")
+        replacing = bool(paper.get("local_pdf_path") or paper.get("local_text_path") or
+                         paper["status"] in {"parsed", "chunked", "indexed"})
+        revision = uuid.uuid4().hex
+        relative_path = f"data/pdfs/paper_{paper_id}_{revision}.pdf"
+        save_path = PROJECT_ROOT / relative_path
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_bytes(content)
+        if not replacing:
+            await repo.attach_pdf(paper_id, relative_path)
+    except BaseException:
+        _active_pipelines.pop(paper_id, None)
+        if save_path is not None:
+            save_path.unlink(missing_ok=True)
+        raise
+    background_tasks.add_task(_run_pipeline_for_paper, paper_id, save_path if replacing else None)
+    return relative_path
+
+
 @app.delete("/papers/{paper_id}")
 async def delete_paper(paper_id: int) -> dict[str, Any]:
     """
@@ -1463,6 +1439,8 @@ async def delete_paper(paper_id: int) -> dict[str, Any]:
     - 数据库中的 paper 及关联的 chunks（级联删除）
     - 本地 PDF 文件和文本文件
     """
+    if paper_id in _active_pipelines:
+        raise HTTPException(status_code=409, detail="这篇文献正在处理，请稍后再删除。")
     paper_repo = PaperRepository()
     paper = await paper_repo.get_paper(paper_id)
 
@@ -1496,142 +1474,88 @@ async def delete_paper(paper_id: int) -> dict[str, Any]:
     }
 
 
-async def _run_pipeline_for_paper(paper_id: int) -> None:
-    """
-    后台流水线：对单篇论文执行完整处理。
-
-    下载 PDF → 解析 → 切块 → 索引。
-    每步更新 pipeline_step 和 pipeline_error 到数据库，供前端查询进度。
-    """
+async def _run_pipeline_for_paper(paper_id: int, replacement_path: Path | None = None) -> None:
+    """从已有产物继续；遇到失败时不运行后续步骤、不标记完成。"""
     import logging
+
+    from app.document.chunker import SectionBasedChunker
+    from app.document.pdf_parser import PdfParser
+    from app.harvest.literature.pdf_resolver import OpenAccessPdfResolver
+    from app.services.pipeline_service import (
+        build_chunks_for_single_paper_service,
+        build_faiss_index_service,
+        parse_single_pdf_service,
+        publish_replacement_pdf,
+    )
 
     logger = logging.getLogger("scholarflow.pipeline")
     repo = PaperRepository()
+    stage = "准备文献"
 
-    async def set_step(step: str) -> None:
+    async def set_step(step: str, label: str) -> None:
+        nonlocal stage
+        stage = label
+        _active_pipelines[paper_id] = step
         logger.info("[paper %d] %s", paper_id, step)
         await repo.update_pipeline_progress(paper_id, step=step, clear_error=True)
-
-    async def set_error(step: str, err_msg: str) -> None:
-        logger.warning("[paper %d] %s 失败: %s", paper_id, step, err_msg)
-        await repo.update_pipeline_progress(paper_id, step=step, error=err_msg)
 
     try:
         paper = await repo.get_paper(paper_id)
         if paper is None:
+            if replacement_path:
+                replacement_path.unlink(missing_ok=True)
             return
 
-        # Step 1: 下载 PDF（直接检查 paper 是否有可下载的 PDF URL）
-        await set_step("downloading_pdf")
-        from app.harvest.literature.pdf_resolver import OpenAccessPdfResolver
+        if replacement_path:
+            await publish_replacement_pdf(paper, replacement_path, set_step)
+            return
 
-        pdf_path = paper.get("local_pdf_path")
-        has_pdf = pdf_path and (PROJECT_ROOT / pdf_path).exists()
-        download_failed = False
-
-        if not has_pdf and paper.get("pdf_url"):
-            resolver = OpenAccessPdfResolver()
-            result = await resolver.download_for_paper(paper, overwrite=False)
-            if result.success:
-                logger.info("[paper %d] PDF 下载成功", paper_id)
-                paper = await repo.get_paper(paper_id)  # 刷新
-            else:
-                await set_error("downloading_pdf", f"PDF 下载失败: {result.message}")
-                download_failed = True
-        elif not has_pdf:
-            logger.info("[paper %d] 无需下载 PDF", paper_id)
-
-        # 检查是否有 PDF 文件可用
-        paper = await repo.get_paper(paper_id)
-        pdf_path = paper.get("local_pdf_path") if paper else None
-        if not pdf_path or not (PROJECT_ROOT / pdf_path).exists():
-            if download_failed:
+        if not existing_file(paper.get("local_pdf_path")):
+            await set_step("downloading_pdf", "获取开放全文")
+            result = await OpenAccessPdfResolver().download_for_paper(paper)
+            if result.status == "no_url":
                 await repo.update_pipeline_progress(
-                    paper_id,
-                    step="failed",
-                    error="PDF 下载失败，无法继续后续步骤。可手动上传 PDF 文件。",
+                    paper_id, step="needs_pdf", error=f"{result.message} 可手动上传 PDF。",
                 )
                 return
-            # 无 PDF 来源（非开放获取），标记完成
-            await repo.update_pipeline_progress(
-                paper_id,
-                step="done",
-                error=None,
-            )
+            if not result.success:
+                raise RuntimeError(f"{result.message} 可重试或手动上传 PDF。")
+            if result.status == "replaced":
+                return  # The resolver has already published the replacement and its index.
+            paper = await repo.get_paper(paper_id)
+            if not paper or not existing_file(paper.get("local_pdf_path")):
+                raise RuntimeError("下载后未找到本地 PDF。")
+
+        if paper["status"] in {"metadata_only", "pdf_downloaded"} or not existing_file(paper.get("local_text_path")):
+            await set_step("parsing_pdf", "解析 PDF")
+            parsed = await parse_single_pdf_service(paper, PdfParser(), overwrite=True)
+            if not parsed["success"]:
+                raise RuntimeError(parsed["message"])
+            paper = await repo.get_paper(paper_id)
+
+        if paper is None:
             return
+        if paper["status"] not in {"chunked", "indexed"} or not await repo.get_embedding_chunk_ids(paper_id):
+            await set_step("building_chunks", "切分正文")
+            chunked = await build_chunks_for_single_paper_service(paper, SectionBasedChunker(), overwrite=True)
+            if not chunked["success"]:
+                raise RuntimeError(chunked["message"])
 
-        # Step 2: 解析 PDF（直接检查 paper 状态）
-        await set_step("parsing_pdf")
-        from app.services.pipeline_service import parse_single_pdf_service
-        from app.document.pdf_parser import PdfParser
-
-        paper = await repo.get_paper(paper_id)
-        if paper and paper.get("local_pdf_path") and not paper.get("local_text_path"):
-            parser = PdfParser()
-            try:
-                parse_result = await parse_single_pdf_service(
-                    paper=paper,
-                    parser=parser,
-                    overwrite=False,
-                )
-                if parse_result.get("success"):
-                    logger.info("[paper %d] PDF 解析成功", paper_id)
-                else:
-                    await set_error("parsing_pdf", parse_result.get("message", "解析失败"))
-            except Exception as exc:
-                await set_error("parsing_pdf", str(exc))
-        else:
-            logger.info("[paper %d] 无需解析（已解析或无 PDF）", paper_id)
-
-        # Step 3: 切块（直接检查 paper 状态）
-        await set_step("building_chunks")
-        from app.services.pipeline_service import build_chunks_for_single_paper_service
-        from app.document.chunker import SectionBasedChunker
-
-        paper = await repo.get_paper(paper_id)
-        if paper and paper.get("local_text_path") and paper.get("status") in ("parsed", "pdf_downloaded"):
-            chunker = SectionBasedChunker()
-            try:
-                chunk_result = await build_chunks_for_single_paper_service(
-                    paper=paper,
-                    chunker=chunker,
-                    overwrite=False,
-                )
-                if chunk_result.get("success"):
-                    logger.info("[paper %d] chunks 构建成功: %d chunks",
-                                paper_id, chunk_result.get("chunk_count", 0))
-                else:
-                    await set_error("building_chunks", chunk_result.get("message", "切块失败"))
-            except Exception as exc:
-                await set_error("building_chunks", str(exc))
-        else:
-            logger.info("[paper %d] 无需切块（已切块或无文本）", paper_id)
-
-        # Step 4: FAISS 索引
-        await set_step("building_index")
-        from app.services.pipeline_service import build_faiss_index_service
-
-        try:
-            index_result = await build_faiss_index_service(limit=200)
-            logger.info("[paper %d] FAISS 索引完成: %s",
-                         paper_id, index_result.get("message", ""))
-        except Exception as exc:
-            await set_error("building_index", str(exc))
-            logger.info("[paper %d] FAISS 索引完成: %s",
-                         paper_id, index_result.get("message", ""))
-        except Exception as exc:
-            await set_error("building_index", str(exc))
-
-        # 检查是否有错误发生
+        await set_step("building_index", "构建索引")
+        await build_faiss_index_service(limit=200, paper_id=paper_id)
         final_paper = await repo.get_paper(paper_id)
-        if final_paper and final_paper.get("pipeline_error"):
-            await repo.update_pipeline_progress(paper_id, step="failed")
-        else:
-            await set_step("done")
+        if not final_paper or final_paper["status"] != "indexed":
+            raise RuntimeError("正文尚未完成索引，请重试处理。")
+        await repo.update_pipeline_progress(paper_id, step="done", clear_error=True)
 
     except Exception as exc:
-        logger.error("[paper %d] 流水线执行失败: %s", paper_id, exc, exc_info=True)
-        await repo.update_pipeline_progress(paper_id, step="failed", error=str(exc))
+        logger.exception("[paper %d] %s失败", paper_id, stage)
+        try:
+            await repo.update_pipeline_progress(paper_id, step="failed", error=f"{stage}失败：{exc}")
+        except Exception:
+            logger.exception("[paper %d] 无法保存处理异常", paper_id)
+    finally:
+        _active_pipelines.pop(paper_id, None)
 
 
 # ============================================================
@@ -1661,7 +1585,7 @@ class AgentChatRequest(BaseModel):
 
 
 @app.post("/agent/chat")
-async def agent_chat(request: AgentChatRequest) -> dict[str, Any]:
+async def agent_chat(request: AgentChatRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
     """
     Agent 对话入口（支持多轮上下文记忆）。
 
@@ -1676,7 +1600,8 @@ async def agent_chat(request: AgentChatRequest) -> dict[str, Any]:
     try:
         from app.agent.agent import run_agent
 
-        result = run_agent(
+        result = await run_in_threadpool(
+            run_agent,
             message=request.message,
             session_id=request.session_id,
             model=request.model,
@@ -1685,6 +1610,8 @@ async def agent_chat(request: AgentChatRequest) -> dict[str, Any]:
             num_ctx=request.num_ctx,
             search_depth=request.search_depth,
         )
+        for paper_id in result["imported_paper_ids"]:
+            _queue_paper_pipeline(background_tasks, paper_id)
 
         return {
             "answer": result["answer"],
@@ -1773,7 +1700,7 @@ async def admin_clear_all() -> dict[str, Any]:
             file_path = pf.get(path_key)
             if file_path:
                 try:
-                    Path(file_path).unlink(missing_ok=True)
+                    resolve_project_path(file_path).unlink(missing_ok=True)
                 except Exception as exc:
                     errors.append(f"删除文件失败 {file_path}: {exc}")
 

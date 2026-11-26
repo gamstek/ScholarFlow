@@ -13,14 +13,16 @@ LangChain Agent — 统一调度 ScholarFlow 的四大功能。
 from __future__ import annotations
 
 import json
-import os
+import tempfile
+import threading
 import time
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
 
 from app.agent.tools import ALL_TOOLS
 
@@ -41,12 +43,12 @@ _AGENT_SYSTEM_PROMPT = """你是 ScholarFlow 文献工作站助手。你可以�
 ## 工具列表
 
 1. **search_papers** — 检索学术论文，支持按关键词/自然语言/作者名（author 参数）搜索。返回 metadata（标题、作者、DOI、年份、期刊、在库状态等）。
-2. **list_library** — 查看本地已入库的文献列表。
+2. **list_library** — 分页查看本地文献库。请求下一页时用上次的 next_offset，有更多结果时告知用户。
 3. **view_paper** — 查看库中论文全文（需 paper_id）。
 4. **ask_paper** — 对本地文献库进行 RAG 问答。
 5. **write_review** — 根据主题撰写文献综述。
 6. **web_search** — 网页搜索引擎，补充 API 覆盖不到的来源（个人主页、Google Scholar 等）。
-7. **import_paper** — 将论文导入本地文献库（入库/保存）。
+7. **import_paper** — 将论文入库并提交后台全文处理。保留检索结果中的期刊、DOI、PMID、PMCID 和 pdf_url；不得编造缺失值，也不得把入库成功说成全文已索引。
 
 ## 回复格式要求（非常重要）
 
@@ -83,6 +85,8 @@ class SessionManager:
     # session_id → { messages, created_at, title }
     _sessions: dict[str, dict[str, Any]] = {}
     _loaded = False
+    _lock = threading.RLock()
+    _turn_locks: dict[str, threading.Lock] = {}
 
     # 每个会话最多保留的历史消息轮数（防止上下文过长）
     MAX_HISTORY_ROUNDS = 10
@@ -90,138 +94,148 @@ class SessionManager:
     @classmethod
     def _load(cls) -> None:
         """从文件加载会话（仅首次调用时执行）。"""
-        if cls._loaded:
-            return
-        cls._loaded = True
-        if not _SESSIONS_FILE.exists():
-            return
-        try:
-            data = json.loads(_SESSIONS_FILE.read_text(encoding="utf-8"))
-            for sid, sdata in data.items():
-                sdata["messages"] = []  # LangChain 对象不可序列化，从 raw 重建
-                cls._sessions[sid] = sdata
-        except Exception:
-            pass
+        with cls._lock:
+            if cls._loaded:
+                return
+            cls._loaded = True
+            if not _SESSIONS_FILE.exists():
+                return
+            try:
+                data = json.loads(_SESSIONS_FILE.read_text(encoding="utf-8"))
+                for sid, sdata in data.items():
+                    if "context_turns" not in sdata:
+                        turns = []
+                        for raw in sdata.get("raw_messages", []):
+                            if raw.get("role") == "human":
+                                turns.append([HumanMessage(content=raw["content"])])
+                            elif raw.get("role") == "ai" and turns:
+                                turns[-1].append(AIMessage(content=raw["content"]))
+                        sdata["context_turns"] = [messages_to_dict(turn) for turn in turns[-cls.MAX_HISTORY_ROUNDS:]]
+                    cls._sessions[sid] = sdata
+            except Exception:
+                pass
 
     @classmethod
     def _persist(cls) -> None:
         """将会话保存到文件。"""
-        try:
-            _SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            # 仅保存可序列化的字段（raw_messages, title, created_at）
-            serializable: dict[str, Any] = {}
-            for sid, s in cls._sessions.items():
-                serializable[sid] = {
-                    "title": s["title"],
-                    "created_at": s["created_at"],
-                    "raw_messages": s.get("raw_messages", []),
-                }
-            _SESSIONS_FILE.write_text(json.dumps(serializable, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        temporary = None
+        with cls._lock:
+            try:
+                _SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=_SESSIONS_FILE.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    json.dump(cls._sessions, file, ensure_ascii=False, indent=2)
+                temporary.replace(_SESSIONS_FILE)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
     @classmethod
     def create_session(cls, title: str = "新对话") -> str:
         """创建新会话，返回 session_id。"""
-        cls._load()
-        session_id = uuid.uuid4().hex[:12]
-        cls._sessions[session_id] = {
-            "messages": [],          # LangChain Message 对象列表
-            "raw_messages": [],      # 原始 dict 列表（供前端回显）
-            "created_at": time.time(),
-            "title": title,
-        }
-        cls._persist()
-        return session_id
+        with cls._lock:
+            cls._load()
+            session_id = uuid.uuid4().hex[:12]
+            cls._sessions[session_id] = {
+                "context_turns": [],
+                "raw_messages": [],
+                "created_at": time.time(),
+                "title": title,
+            }
+            cls._persist()
+            return session_id
 
     @classmethod
     def get_or_create_session(cls, session_id: str | None) -> str:
         """获取会话，不存在则创建。"""
-        cls._load()
-        if session_id and session_id in cls._sessions:
-            return session_id
-        return cls.create_session()
+        with cls._lock:
+            cls._load()
+            if session_id and session_id in cls._sessions:
+                return session_id
+            return cls.create_session()
 
     @classmethod
-    def get_history(cls, session_id: str) -> list:
+    def turn_lock(cls, session_id: str) -> threading.Lock:
+        with cls._lock:
+            return cls._turn_locks.setdefault(session_id, threading.Lock())
+
+    @classmethod
+    def get_history(cls, session_id: str, max_chars: int = 32_000) -> list:
         """获取会话的 LangChain 消息历史。"""
-        cls._load()
-        session = cls._sessions.get(session_id)
-        if not session:
-            return []
-        # 只取最近 MAX_HISTORY_ROUNDS * 2 条消息（每轮 human+ai）
-        messages = session["messages"]
-        max_msgs = cls.MAX_HISTORY_ROUNDS * 2
-        if len(messages) > max_msgs:
-            messages = messages[-max_msgs:]
-        return messages
+        with cls._lock:
+            cls._load()
+            turns = cls._sessions.get(session_id, {}).get("context_turns", [])
+            # Trim complete turns, keeping the latest tool call/result pairing intact.
+            retained = []
+            remaining = max_chars
+            for turn in reversed(turns[-cls.MAX_HISTORY_ROUNDS:]):
+                size = sum(len(str(msg["data"].get("content", ""))) for msg in turn)
+                if retained and size > remaining:
+                    break
+                retained.append(turn)
+                remaining -= size
+            return [message for turn in reversed(retained) for message in messages_from_dict(turn)]
 
     @classmethod
-    def add_message(cls, session_id: str, role: str, content: str, tool_calls: list | None = None) -> None:
-        """向会话追加消息。"""
-        cls._load()
-        session = cls._sessions.get(session_id)
-        if not session:
-            return
-
-        # LangChain 消息（供 Agent 上下文）
-        if role == "human":
-            session["messages"].append(HumanMessage(content=content))
-        else:
-            session["messages"].append(AIMessage(content=content))
-
-        # 原始消息（供前端回显）
-        raw_msg: dict[str, Any] = {"role": role, "content": content}
-        if tool_calls:
-            raw_msg["tool_calls"] = tool_calls
-        session["raw_messages"].append(raw_msg)
-
-        # 第一条用户消息作为会话标题
-        if role == "human" and len(session["raw_messages"]) == 1:
-            session["title"] = content[:30] + ("..." if len(content) > 30 else "")
-
-        cls._persist()
+    def add_turn(cls, session_id: str, prompt: str, answer: str, tool_calls: list, generated: list) -> None:
+        with cls._lock:
+            cls._load()
+            session = cls._sessions.get(session_id)
+            if session is None:
+                return
+            raw = session["raw_messages"]
+            if not raw:
+                session["title"] = prompt[:30] + ("..." if len(prompt) > 30 else "")
+            raw.extend([{"role": "human", "content": prompt},
+                        {"role": "ai", "content": answer, "tool_calls": tool_calls}])
+            context = session["context_turns"]
+            context.append(messages_to_dict([HumanMessage(content=prompt), *generated]))
+            session["context_turns"] = context[-cls.MAX_HISTORY_ROUNDS:]
+            cls._persist()
 
     @classmethod
     def get_raw_messages(cls, session_id: str) -> list[dict]:
         """获取会话的原始消息列表（供前端回显）。"""
-        cls._load()
-        session = cls._sessions.get(session_id)
-        if not session:
-            return []
-        return session["raw_messages"]
+        with cls._lock:
+            cls._load()
+            return deepcopy(cls._sessions.get(session_id, {}).get("raw_messages", []))
 
     @classmethod
     def list_sessions(cls) -> list[dict]:
         """列出所有会话（按创建时间倒序）。"""
-        cls._load()
         sessions = []
-        for sid, s in cls._sessions.items():
-            sessions.append({
-                "session_id": sid,
-                "title": s["title"],
-                "created_at": s["created_at"],
-                "message_count": len(s["raw_messages"]),
-            })
+        with cls._lock:
+            cls._load()
+            for sid, s in cls._sessions.items():
+                sessions.append({
+                    "session_id": sid,
+                    "title": s["title"],
+                    "created_at": s["created_at"],
+                    "message_count": len(s["raw_messages"]),
+                })
         sessions.sort(key=lambda x: x["created_at"], reverse=True)
         return sessions
 
     @classmethod
     def delete_session(cls, session_id: str) -> bool:
         """删除会话。"""
-        cls._load()
-        if session_id in cls._sessions:
-            del cls._sessions[session_id]
-            cls._persist()
-            return True
-        return False
+        with cls._lock:
+            cls._load()
+            if session_id in cls._sessions:
+                del cls._sessions[session_id]
+                cls._turn_locks.pop(session_id, None)
+                cls._persist()
+                return True
+            return False
 
     @classmethod
     def clear_all(cls) -> None:
         """清空所有会话。"""
-        cls._load()
-        cls._sessions.clear()
-        cls._persist()
+        with cls._lock:
+            cls._load()
+            cls._sessions.clear()
+            cls._turn_locks.clear()
+            cls._persist()
 
 
 # ============================================================
@@ -289,7 +303,11 @@ def run_agent(
     """
     # 获取或创建会话
     sid = SessionManager.get_or_create_session(session_id)
+    with SessionManager.turn_lock(sid):
+        return _invoke_turn(sid, message, temperature, num_ctx, search_depth)
 
+
+def _invoke_turn(sid: str, message: str, temperature: float, num_ctx: int, search_depth: str) -> dict[str, Any]:
     # 根据搜索深度注入前置指令
     if search_depth == "quick":
         depth_instruction = "[搜索深度：快速] 只需列出标题和年份，回复简洁。\n"
@@ -298,11 +316,7 @@ def run_agent(
 
     augmented_message = depth_instruction + message
 
-    # 记录用户消息（原始消息，不含注入指令）
-    SessionManager.add_message(sid, "human", message)
-
-    # 获取历史上下文
-    chat_history = SessionManager.get_history(sid)
+    chat_history = SessionManager.get_history(sid, max_chars=max(4_000, min(32_000, num_ctx * 3)))
 
     agent = get_agent(
         temperature=temperature,
@@ -310,32 +324,49 @@ def run_agent(
     )
 
     # 构建消息列表：历史 + 当前输入（含深度指令）
-    messages = list(chat_history) + [HumanMessage(content=augmented_message)]
+    current_prompt = HumanMessage(content=augmented_message, id=uuid.uuid4().hex)
+    messages = list(chat_history) + [current_prompt]
 
     result = agent.invoke({"messages": messages})
 
     # 从返回的消息列表中提取结果
     output_messages = result.get("messages", [])
+    for i, msg in enumerate(output_messages):
+        if isinstance(msg, HumanMessage) and msg.id == current_prompt.id:
+            output_messages = output_messages[i + 1:]
+            break
     answer = ""
     tool_calls: list[dict[str, Any]] = []
+    calls_by_id: dict[str, dict[str, Any]] = {}
+    imported_paper_ids: set[int] = set()
 
     for msg in output_messages:
         if isinstance(msg, AIMessage):
             # 检查是否有工具调用
             if hasattr(msg, "tool_calls") and msg.tool_calls:
                 for tc in msg.tool_calls:
-                    tool_calls.append({
+                    call = {
                         "tool": tc.get("name", ""),
                         "input": tc.get("args", {}),
-                        "output": "",  # 将在后续 ToolMessage 中填充
-                    })
+                        "output": "",
+                    }
+                    tool_calls.append(call)
+                    if tc.get("id"):
+                        calls_by_id[tc["id"]] = call
             # 最后一条 AIMessage（不含 tool_calls）是最终回答
             if msg.content and not (hasattr(msg, "tool_calls") and msg.tool_calls):
                 answer = msg.content
         elif isinstance(msg, ToolMessage):
-            # 将 tool 输出关联到最近的 tool_call
-            if tool_calls and not tool_calls[-1]["output"]:
-                tool_calls[-1]["output"] = str(msg.content)[:500]
+            call = calls_by_id.get(msg.tool_call_id)
+            if call:
+                call["output"] = str(msg.content)[:500]
+                if call["tool"] == "import_paper" and msg.status == "success":
+                    try:
+                        imported = json.loads(msg.content)
+                        if imported.get("status") != "indexed" and type(imported.get("paper_id")) is int:
+                            imported_paper_ids.add(imported["paper_id"])
+                    except (ValueError, TypeError, AttributeError):
+                        pass
 
     # 兜底：如果没提取到 answer，取最后一条消息
     if not answer:
@@ -347,11 +378,14 @@ def run_agent(
     if not answer:
         answer = "（Agent 未返回有效回答）"
 
-    # 记录 Agent 回复
-    SessionManager.add_message(sid, "ai", answer, tool_calls)
+    generated = [msg for msg in output_messages if isinstance(msg, (AIMessage, ToolMessage))]
+    if not generated or not isinstance(generated[-1], AIMessage) or generated[-1].tool_calls:
+        generated.append(AIMessage(content=answer))
+    SessionManager.add_turn(sid, message, answer, tool_calls, generated)
 
     return {
         "answer": answer,
         "tool_calls": tool_calls,
+        "imported_paper_ids": sorted(imported_paper_ids),
         "session_id": sid,
     }

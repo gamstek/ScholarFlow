@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import {
-  ArrowLeft, FileText, BookOpen, Loader2, ExternalLink,
+  ArrowLeft, FileText, BookOpen, Loader2, ExternalLink, Download,
   FolderOpen, Eye,
 } from 'lucide-react';
 import { api, type PaperDetail, type PaperText } from '../lib/api';
+import { DoiLink } from '../components/DoiLink';
 
 interface PaperDetailPageProps {
   paperId: number;
@@ -37,9 +38,7 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
         setPaper(paperData);
         setTextData(text);
         // 如果没有文本但有 PDF，默认显示 PDF
-        if (!text?.full_text && paperData.local_pdf_path) {
-          setViewMode('pdf');
-        }
+        setViewMode(!text?.full_text && paperData.has_pdf ? 'pdf' : 'text');
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -68,13 +67,14 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
     );
   }
 
-  const hasPdf = !!paper.local_pdf_path;
+  const hasPdf = paper.has_pdf;
   const hasText = !!(textData?.full_text);
+  const pdfUrl = `/papers/${paperId}/pdf`;
 
   return (
     <div className="animate-fade-in">
       {/* 顶栏 */}
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <button
           onClick={onBack}
           className="flex items-center gap-1.5 text-sm text-gray-500 hover:text-gray-700 transition-colors"
@@ -109,25 +109,21 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
               </button>
             </div>
           )}
-          {paper.doi && (
-            <a
-              href={`https://doi.org/${paper.doi}`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-xs text-gray-500 transition-colors"
-            >
-              DOI <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
           {hasPdf && (
             <a
-              href={`/papers/${paperId}/pdf`}
+              href={pdfUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition-colors"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              新窗口打开 PDF
+              新窗口预览
+            </a>
+          )}
+          {hasPdf && (
+            <a href={`${pdfUrl}?download=1`}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs">
+              <Download aria-hidden="true" className="w-3.5 h-3.5" /> 下载 PDF
             </a>
           )}
         </div>
@@ -141,8 +137,8 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
       {/* 元信息 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-500 mb-4">
         {paper.year && <span>{paper.year}</span>}
-        {paper.journal && <span className="italic">{paper.journal}</span>}
-        {paper.doi && <span className="text-gray-400 font-mono">{paper.doi}</span>}
+        <span className="text-gray-700">期刊：{paper.journal?.trim() || '未提供'}</span>
+        {paper.doi && <span className="flex min-w-0 items-baseline gap-1">DOI：<DoiLink doi={paper.doi} /></span>}
       </div>
 
       {/* 摘要 */}
@@ -167,7 +163,7 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
           <div className="space-y-1 text-xs text-gray-500 font-mono">
             {paper.local_pdf_path && (
               <div>
-                <span className="text-gray-400">PDF: </span>
+                <span className="text-gray-500">{hasPdf ? '已保存的 PDF：' : '原 PDF 路径（文件缺失）：'}</span>
                 <span>{paper.local_pdf_path}</span>
               </div>
             )}
@@ -186,9 +182,9 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
         {viewMode === 'pdf' && hasPdf ? (
           <div className="h-[800px]">
             <iframe
-              src={`/papers/${paperId}/pdf`}
+              src={pdfUrl}
               className="w-full h-full border-0"
-              title="PDF Viewer"
+              title={`PDF 原文：${paper.title}`}
             />
           </div>
         ) : (
@@ -207,12 +203,9 @@ export function PaperDetailPage({ paperId, onBack }: PaperDetailPageProps) {
             ) : (
               <div className="text-sm text-gray-400 text-center py-8">
                 <FileText className="w-8 h-8 mx-auto mb-2 text-gray-300" />
-                <p>该文献尚未解析全文</p>
+                <p>{paper.is_processing ? '正在处理全文' : '暂无可读全文'}</p>
                 <p className="text-xs mt-1">
-                  状态: {paper.status}
-                  {hasPdf
-                    ? '（PDF 已下载但未解析，请通过流水线处理）'
-                    : '（请先下载 PDF）'}
+                  {paper.pipeline_error || '可返回文献库重试处理，或上传 PDF。'}
                 </p>
               </div>
             )}

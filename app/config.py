@@ -102,6 +102,7 @@ class AppConfig:
             "SEMANTIC_SCHOLAR_API_KEY", ""
         )
         self.pubmed_api_key: str = os.getenv("PUBMED_API_KEY", "")
+        self.openalex_api_key: str = os.getenv("OPENALEX_API_KEY", "").strip()
 
         # ========== Embedding ==========
         self.bge_model_path: str = os.getenv("BGE_MODEL_PATH", "embedding/bge-m3")
